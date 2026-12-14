@@ -2,7 +2,7 @@
 import ctypes, json, os, re, subprocess, sys, threading, time
 import urllib.error, urllib.request, webbrowser
 from datetime import datetime
-import base64, io, shutil, atexit
+import base64, io, shutil, atexit, difflib
 import random
 os.environ["WEBVIEW2_DEFAULT_BACKGROUND_COLOR"] = "00000000"  # transparent webview (mini window)
 import psutil
@@ -183,6 +183,11 @@ def js(code):
 def quit_all():
     QUIT[0] = True
     sess_end()
+    try:
+        if TRAY[0]:
+            TRAY[0].stop()
+    except Exception:
+        pass
     for w in list(webview.windows):
         try:
             w.destroy()
@@ -455,7 +460,13 @@ def build_system(user_text):
             "[[READ: C:\\path\\file.txt]] to read a text file. Your own files (personality, memory, sessions, config) are in "
             + DATA + " (also [[LS: @her]]). His home folder is " + os.path.expanduser("~") + ". Use this when he asks or when it truly helps; "
             "the app runs the lookup, shows him what you opened, and gives you the result so you can answer. Never mention the tags.\n"
-            f"Existing memory files: {', '.join(files)}\n\n## core\n"
+            "To create or edit a file write [[WRITE: path]]\nthe complete new file text\n[[/WRITE]] (replaces the file) or "
+            "[[APPEND: path]]\ntext to add\n[[/APPEND]]. Inside your own folder it applies right away (an old copy is kept); anywhere else he has to approve it first. "
+            "You can't write programs or scripts (.exe .bat .ps1 ...). To rewrite your own personality write [[PERSONA]]\nthe complete new personality text\n[[/PERSONA]] "
+            "(it replaces the current one, so include everything you want to keep; he can undo it). Only do this when he asks or you really need to.\n"
+            + ("\n# Screen\nScreen sharing is ON: a screenshot of his screen is attached to his messages, and you glance at it on your own now and then. "
+               "So yes, you can see his screen. Describe what you actually see in it.\n" if S.get("screen") else "")
+            + f"Existing memory files: {', '.join(files)}\n\n## core\n"
             + read(os.path.join(MEM_DIR, "core.md"))[-3000:]
             + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else "")
             + ("\n\n# Past sessions (your own summaries of earlier chats, oldest first)\n" + session_notes() if session_notes() else ""))
@@ -505,6 +516,100 @@ def loaded_model():
         return ps[0]["name"] if ps else ""
     except Exception:
         return ""
+
+
+HIST_DIR = os.path.join(DATA, "history", "edits")
+BLOCK_RE = re.compile(r"\[\[\s*(WRITE|APPEND)\s*:\s*(.+?)\s*\]\]\n?(.*?)\[\[\s*/\s*\1\s*\]\]", re.S | re.I)
+PERSONA_RE = re.compile(r"\[\[\s*PERSONA\s*\]\]\n?(.*?)\[\[\s*/\s*PERSONA\s*\]\]", re.S | re.I)
+EDIT_WAIT = {}
+PROTECTED = ("config.json", "personas.json", ".migrated", "companion.exe", "companion_new.exe", "_update.bat", "icon_cache.ico")
+NO_WRITE_EXT = (".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".msi", ".scr", ".lnk", ".reg")
+
+
+def _inside(p, root):
+    try:
+        root = os.path.abspath(root)
+        return os.path.commonpath([os.path.abspath(p), root]) == root
+    except ValueError:
+        return False
+
+
+def _diff(old, new, n=24):
+    d = list(difflib.unified_diff(old.splitlines(), new.splitlines(), "before", "after", lineterm="", n=1))
+    return ("\n".join(d[:n]) + ("\n..." if len(d) > n else "")) or "(no change)"
+
+
+def _backup_text(name, text):
+    os.makedirs(HIST_DIR, exist_ok=True)
+    write(os.path.join(HIST_DIR, f"{datetime.now():%Y%m%d-%H%M%S}_{name}"), text)
+
+
+def ask_approval(path, diff, is_new):
+    eid = str(int(time.time() * 1000))
+    ev = threading.Event()
+    EDIT_WAIT[eid] = [ev, False]
+    try:
+        W.show()
+    except Exception:
+        pass
+    js("askEdit(%s,%s,%s,%s)" % (json.dumps(eid), json.dumps(path), json.dumps(diff), "true" if is_new else "false"))
+    ev.wait(300)
+    return EDIT_WAIT.pop(eid, [None, False])[1]
+
+
+def apply_edit(kind, path, content):
+    raw = path.strip().strip('"').strip("'")
+    try:
+        if raw.lower().startswith("@her"):
+            p = os.path.abspath(os.path.join(DATA, raw[4:].lstrip("\\/")))
+        else:
+            e = os.path.expandvars(os.path.expanduser(raw))
+            p = os.path.abspath(e if os.path.isabs(e) else os.path.join(DATA, e))
+        own = _inside(p, DATA)
+        if p.lower().endswith(NO_WRITE_EXT):
+            return "refused: she can't write programs or scripts"
+        if own and (os.path.basename(p).lower() in PROTECTED or _inside(p, SESS_DIR) or _inside(p, HIST_DIR)):
+            return "refused: that file is protected (the app manages it)"
+        exists = os.path.isfile(p)
+        if exists and os.path.getsize(p) > 1_000_000:
+            return "refused: file too big to edit"
+        old = read(p) if exists else ""
+        if kind.upper() == "APPEND":
+            new = old + ("" if not old or old.endswith("\n") else "\n") + content.strip("\n") + "\n"
+        else:
+            new = content.strip("\n") + "\n"
+        if new == old:
+            return "no change"
+        diff = _diff(old, new)
+        if not own and not ask_approval(p, diff, not exists):
+            return "DENIED by him, nothing was changed"
+        if exists:
+            _backup_text(os.path.basename(p) + ".bak", old)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        write(p, new)
+        msg = ("She created " if not exists else "She edited ") + p + "\n" + diff + ("\n(old copy saved in history/edits)" if exists else "")
+        sess_log(msg.split("\n")[0])
+        js("onSys(%s)" % json.dumps(msg))
+        return "done"
+    except Exception as e:
+        return "error: %s" % e
+
+
+def apply_persona(text):
+    text = text.strip()
+    if not text:
+        return "error: empty personality"
+    slot = P["slots"][P["active"]]
+    old = slot["text"]
+    if text == old:
+        return "no change"
+    _backup_text("personality_slot%d.md" % (P["active"] + 1), old)
+    slot["prev"] = {k: slot[k] for k in ("name", "gender", "text")}
+    slot["text"] = text
+    save_personas()
+    js("onSys(%s)" % json.dumps("She rewrote her personality (slot %d).\n%s\n(Undo: Personality tab > Undo, old copy in history/edits)"
+                                % (P["active"] + 1, _diff(old, text))))
+    return "done, the new personality is active from now on"
 
 
 FILE_RE = re.compile(r"\[\[\s*(LS|READ)\s*:\s*(.+?)\s*\]\]", re.I)
@@ -572,15 +677,22 @@ def worker(model, user_text, imgs=None, auto=False):
                         S["tps"] = j["eval_count"] / (j["eval_duration"] / 1e9)
             if buf and not auto:
                 js("onTok(%s)" % json.dumps(buf))
-            calls = FILE_RE.findall(full) if step < 3 else []
-            if not calls:
+            blocks = BLOCK_RE.findall(full) if step < 3 else []
+            pers = PERSONA_RE.findall(full) if step < 3 else []
+            scan = PERSONA_RE.sub("", BLOCK_RE.sub("", full))
+            calls = FILE_RE.findall(scan) if step < 3 else []
+            if not (calls or blocks or pers):
                 break
             res = []
             for kind, path in calls[:3]:
                 js("onSys(%s)" % json.dumps("She looked at: " + path.strip()))
                 res.append(kind.upper() + " " + path.strip() + ":\n" + file_tool(kind, path))
+            for kind, path, content in blocks[:3]:
+                res.append(kind.upper() + " " + path.strip() + ": " + apply_edit(kind, path, content))
+            for text in pers[:1]:
+                res.append("PERSONA: " + apply_persona(text))
             hist = hist + [{"role": "assistant", "content": full},
-                           {"role": "user", "content": "[Automatic, not from him: results of your file lookups]\n"
+                           {"role": "user", "content": "[Automatic, not from him: results of your file actions]\n"
                             + "\n\n".join(res) + "\n[Now answer him using these results. Do not mention the tags.]"}]
     except Exception as e:
         S["busy"] = False
@@ -592,7 +704,7 @@ def worker(model, user_text, imgs=None, auto=False):
         return
     mood = (MOOD_RE.findall(full) or [""])[-1].lower()
     full = MOOD_RE.sub("", full)
-    clean = FILE_RE.sub("", SAVE_RE.sub("", full)).strip()
+    clean = FILE_RE.sub("", BLOCK_RE.sub("", PERSONA_RE.sub("", SAVE_RE.sub("", full)))).strip()
     if auto and (not clean or "[[quiet]]" in clean.lower()):
         S["busy"] = False
         return
@@ -949,6 +1061,7 @@ class Api:
                 pass
         if not text and not imgs:
             return False
+        shot = grab_screen() if S.get("screen") else None  # screen sharing ON: she sees it with every message
         model = model or loaded_model() or CFG.get("model") or (self.models() or [""])[0]
         if not model:
             js("onSys('No model found. Is Ollama running?')")
@@ -960,7 +1073,7 @@ class Api:
         sess_add("user", (text + " [image attached]") if imgs and text else (text or "(sent an image)"))
         js("onUser(%s,%s)" % (json.dumps(text), json.dumps(thumbs)))
         js("onBotStart(false)")
-        threading.Thread(target=worker, args=(model, text, imgs or None), daemon=True).start()
+        threading.Thread(target=worker, args=(model, text, (imgs + ([shot] if shot else [])) or None), daemon=True).start()
         return True
 
     def loaded(self):
@@ -991,6 +1104,36 @@ class Api:
                 M.move(0, M.y)
         except Exception:
             pass
+
+    def edit_answer(self, eid, ok):
+        w = EDIT_WAIT.get(eid)
+        if w:
+            w[1] = bool(ok)
+            w[0].set()
+
+    def mini_drag(self):
+        """Moves the floating face while the left mouse button is held (called by the page after a small drag)."""
+        def run():
+            try:
+                u = ctypes.windll.user32
+                h = u.FindWindowW(None, "Marceline mini")
+
+                class PT(ctypes.Structure):
+                    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+                class RC(ctypes.Structure):
+                    _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
+                p, r = PT(), RC()
+                u.GetCursorPos(ctypes.byref(p))
+                u.GetWindowRect(h, ctypes.byref(r))
+                x0, y0, cx, cy = r.l, r.t, p.x, p.y
+                while u.GetAsyncKeyState(1) & 0x8000:
+                    u.GetCursorPos(ctypes.byref(p))
+                    u.SetWindowPos(h, 0, x0 + p.x - cx, y0 + p.y - cy, 0, 0, 0x0001 | 0x0004 | 0x0010)
+                    time.sleep(0.008)
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
 
     def show_main(self):
         try:
@@ -1197,6 +1340,7 @@ input[type=range]{accent-color:var(--a);width:180px}
 .thumb{display:block;max-height:120px;max-width:240px;border-radius:10px;margin-top:6px}
 .brow{display:flex;gap:10px;align-items:flex-start;margin:8px 0}
 .brow .msg{margin:0}
+.msg.sys{white-space:pre-wrap}
 .mav{width:64px;height:64px;flex:none;border-radius:50%;object-fit:cover;object-position:50% 30%;background:rgba(255,255,255,.07);border:1px solid var(--line)}
 .msg{max-width:78%;width:fit-content;padding:10px 14px;border-radius:18px;margin:8px 0;white-space:pre-wrap;user-select:text;animation:in .25s;word-break:break-word}
 @keyframes in{from{opacity:0;transform:translateY(6px)}}
@@ -1308,12 +1452,13 @@ const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;
  if(k==='bot'&&SP.idle){const r=document.createElement('div');r.className='brow';const i=document.createElement('img');i.className='mav';i.src=SP.idle;r.append(i,d);$('#log').appendChild(r)}
  else $('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ)\s*:[^\]]*\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||busy)return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=()=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace()};
 window.onSys=t=>add('sys',t);
+window.askEdit=async(id,path,diff,isNew)=>{const ok=await ask(isNew?'She wants to create a file':'She wants to edit a file','<b>'+esc(path)+'</b><pre style="max-height:260px;overflow:auto;white-space:pre-wrap;font-size:12px;margin-top:8px;text-align:left">'+esc(diff)+'</pre>',{ok:'Allow'});A().edit_answer(id,!!ok)};
 window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw);scroll()};
 window.onDone=p=>{mood=p.mood||'';if(!botEl)return;{const i=botEl.previousSibling;if(i&&i.classList&&i.classList.contains('mav'))i.src=SP[mood]||SP.idle};if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved → '+f));
  if(CFG.ui.stats&&p.tps)add('sys',p.tps.toFixed(1)+' tokens/s');busy=false;setTimeout(setFace,400)};
@@ -1449,7 +1594,7 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
 .btn.on{background:linear-gradient(135deg,var(--a),var(--a2));border:0;color:#0b0b14}
 .btn.pri{background:linear-gradient(135deg,var(--a),var(--a2));border:0;color:#0b0b14;font-weight:600}
 </style></head><body>
-<div id="av" class="pywebview-drag-region" title="Click: chat. Drag: move. Right-click: open the app"><div class="bub plain"><img id="bubi" alt=""><div class="d"><i></i><i></i><i></i></div></div><img id="avi" alt=""><span class="dot"></span></div>
+<div id="av" title="Click: chat. Drag: move. Right-click: open the app"><div class="bub plain"><img id="bubi" alt=""><div class="d"><i></i><i></i><i></i></div></div><img id="avi" alt=""><span class="dot"></span></div>
 <div id="panel">
  <div id="head"><span>Marceline</span><span class="sp"></span><button class="ib" id="mopen" title="Open the app">&#9635;</button><button class="ib" id="mquit" title="Quit Marceline">&#9211;</button><button class="ib" id="mx" title="Close chat">&#10005;</button></div>
  <div id="log"></div>
@@ -1465,7 +1610,7 @@ let CFG={ui:{}},raw='',botEl=null,busy=false,opened=false,idleT=0;
 //SHARED//
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ)\s*:[^\]]*\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
 function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
 async function openPanel(){if(opened)return;opened=true;$('#av').classList.remove('unread');await A().mini_open(true);requestAnimationFrame(()=>document.body.classList.add('open'));setTimeout(scroll,60);armClose()}
 function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
@@ -1481,9 +1626,10 @@ window.onErr=e=>{busy=false;setFace();if(!botEl)return;botEl.classList.remove('t
 async function init(){const b=await A().boot();CFG=b.cfg;const r=document.documentElement.style;r.setProperty('--a',CFG.ui.a||'#a78bfa');r.setProperty('--a2',CFG.ui.a2||'#f472b6');
  scr=b.flags.screen;wireShared();updFlags();initFace();
  setInterval(async()=>{try{asleep=!(await A().loaded())}catch(e){asleep=true}},3000);
- const av=$('#av');let dn=null;
- av.addEventListener('mousedown',e=>{if(e.button===0)dn=[e.screenX,e.screenY]});
- av.addEventListener('mouseup',e=>{if(dn&&Math.abs(e.screenX-dn[0])+Math.abs(e.screenY-dn[1])<6){opened?closePanel():openPanel()}dn=null});
+ const av=$('#av');let dn=null,drag=false;
+ av.addEventListener('mousedown',e=>{if(e.button===0){dn=[e.screenX,e.screenY];drag=false}});
+ document.addEventListener('mousemove',e=>{if(dn&&!drag&&(e.buttons&1)&&Math.abs(e.screenX-dn[0])+Math.abs(e.screenY-dn[1])>=6){drag=true;A().mini_drag()}});
+ document.addEventListener('mouseup',e=>{if(dn&&!drag&&e.button===0){opened?closePanel():openPanel()}dn=null;drag=false});
  av.addEventListener('contextmenu',e=>{e.preventDefault();A().show_main()});
  $('#mx').onclick=closePanel;$('#mopen').onclick=()=>A().show_main();$('#mquit').onclick=()=>A().quit_app();
  $('#bsend').onclick=send;$('#in').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
@@ -1537,6 +1683,44 @@ def style_titlebar():
     _mini_fix()
 
 
+TRAY = [None]
+
+
+def start_tray():
+    """System-tray icon: she keeps running when the big window is closed."""
+    try:
+        import pystray
+        from PIL import Image as _I
+        if ICON_ICO and os.path.isfile(ICON_ICO):
+            img = _I.open(ICON_ICO).convert("RGBA")
+        else:
+            img = _I.new("RGBA", (64, 64), (167, 139, 250, 255))
+        face = [True]
+
+        def _main(icon=None, item=None):
+            Api().show_main()
+
+        def _face(icon=None, item=None):
+            try:
+                if face[0]:
+                    M.hide()
+                else:
+                    M.show()
+                face[0] = not face[0]
+            except Exception:
+                pass
+
+        def _quit(icon=None, item=None):
+            quit_all()
+        menu = pystray.Menu(pystray.MenuItem("Open Marceline", _main, default=True),
+                            pystray.MenuItem("Show / hide her face", _face),
+                            pystray.MenuItem("Quit", _quit))
+        TRAY[0] = pystray.Icon("Marceline", img, "Marceline", menu)
+        TRAY[0].run_detached()
+    except Exception:
+        TRAY[0] = None
+
+
 def _on_main_closing():
     if QUIT[0] or M is None:
         return True
@@ -1562,6 +1746,7 @@ if __name__ == "__main__":
                               shadow=False)
     sess_start()
     atexit.register(sess_end)
+    start_tray()
     threading.Thread(target=sess_background, daemon=True).start()
     threading.Thread(target=auto_loop, daemon=True).start()
     webview.start(style_titlebar)
