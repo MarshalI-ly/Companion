@@ -17,8 +17,8 @@ jobs:
       - name: Set version from run number
         shell: bash
         run: sed -i 's/^APP_VERSION = .*/APP_VERSION = "0.1.${{ github.run_number }}"/' companion.py
-      - run: pip install pyinstaller
-      - run: pyinstaller --onefile --noconsole --name Companion companion.py
+      - run: pip install pyinstaller -r requirements.txt
+      - run: pyinstaller --onefile --noconsole --name Companion --collect-all webview --collect-all pythonnet --collect-all clr_loader --hidden-import clr companion.py
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.1.${{ github.run_number }}
