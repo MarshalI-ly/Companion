@@ -718,7 +718,7 @@ PLAY_SYS = ("\n\n# You are controlling his PC right now\nGoal: %s\nEach turn you
             "that space). Write ONE short sentence about what you see and do, then up to 4 action tags, in order: [[CLICK: x,y]] "
             "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: name]] "
             "[[HOLD: key, seconds]] [[WAIT: seconds]]. When the goal is done, or you are stuck, or something looks unsafe, end "
-            "with [[DONE: one line for him]]. Never use any other tags.")
+            "with [[DONE: one line for him]]. Never use any other tags. Windows tips: Task Manager is [[KEY: ctrl+shift+esc]]; to open any app press [[KEY: win]], then [[TYPE: its name]], then [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him.")
 TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs it and gives you the result so you can answer. "
              "Never mention the tags. [[SEARCH: query]] web search. [[WEATHER: place]] weather and forecast. [[WEB: url]] read a web page. [[REMIND: 10 | text]] reminder "
              "(minutes, or 30s, 2h, or a clock time like 17:30; [[REMIND: list]] lists them). [[CLIPGET]] / [[CLIPSET: text]] "
@@ -729,7 +729,7 @@ TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs i
              "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: ctrl+c]] "
              "[[HOLD: w, 2]] (key down for seconds), and [[PLAY: goal]] to take over and play a game or do any task that needs more than one or two actions on his screen "
              "(it runs by itself after one approval, so use it instead of asking him to say continue). After control actions you "
-             "get a fresh screenshot, so chain several actions in one reply. Only use tools when they help or he asks.\n")
+             "get a fresh screenshot, so chain several actions in one reply. Only use tools when they help or he asks. Windows tips: Task Manager is [[KEY: ctrl+shift+esc]]; to open any app press [[KEY: win]], then [[TYPE: its name]], then [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him.\n")
 
 
 def tools_doc():
@@ -741,6 +741,52 @@ def _f12():
         return bool(ctypes.windll.user32.GetAsyncKeyState(0x7B) & 0x8000)
     except Exception:
         return False
+
+
+STOP_RE = re.compile(r"/?(stop|halt|abort|cancel)( it| now| that| her| please| pls)?[.! ]*", re.I)
+
+
+def stop_all():
+    """Hard stop: she lets go of mouse and keyboard, pending questions are denied, tool chains and play mode end."""
+    S["stop"] = True
+    TRUST[0] = 0
+    for w in list(ASK.values()):
+        w[1] = "deny"
+        w[0].set()
+    js("onSys('Stopped. She has no control of your PC now.')")
+
+    def clear():
+        for _ in range(90):
+            if not S.get("playing") and not S["busy"]:
+                break
+            time.sleep(1)
+        time.sleep(1.5)
+        S["stop"] = False
+    threading.Thread(target=clear, daemon=True).start()
+
+
+def unload_now():
+    """Stop anything she is doing, then unload the model so nothing can wake it back up."""
+    if S.get("playing") or S["busy"]:
+        stop_all()
+        for _ in range(15):
+            if not S.get("playing") and not S["busy"]:
+                break
+            time.sleep(1)
+    m = loaded_model()
+    if m:
+        http_json(OLLAMA + "/api/generate", {"model": m, "keep_alive": 0}, timeout=60)
+    return m
+
+
+def hotkey_loop():
+    """F12 anywhere = stop her, instantly."""
+    last = 0.0
+    while not QUIT[0]:
+        time.sleep(0.1)
+        if _f12() and time.time() - last > 2 and (S.get("playing") or S["busy"] or time.time() < TRUST[0]):
+            last = time.time()
+            stop_all()
 
 
 def ask_action(title, detail, trust=False, key=""):
@@ -1309,12 +1355,13 @@ def tool_play(goal):
 
 
 def play_loop(goal):
-    result, model = "stopped", ""
+    result, model, stopped = "stopped", "", False
     try:
         model = loaded_model() or _ollama_model()
-        hist = []
+        hist, recent, idle = [], [], 0
+        deadline = time.time() + 300
         for _ in range(max(1, int(CFG.get("play_max_steps") or 60))):
-            if S.get("stop") or _f12() or time.time() > TRUST[0]:
+            if S.get("stop") or _f12() or time.time() > min(TRUST[0], deadline):
                 result = "he stopped me or the 5 minutes ran out"
                 break
             img = shot_b64()
@@ -1323,16 +1370,27 @@ def play_loop(goal):
             body = {"model": model, "messages": msgs, "stream": False, "think": False, "keep_alive": keep_alive(),
                     "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": 0.5, "num_predict": 160}}
             txt = (http_json(OLLAMA + "/api/chat", body, timeout=180).get("message") or {}).get("content", "")
+            if S.get("stop") or _f12() or time.time() > min(TRUST[0], deadline):
+                result = "he stopped me or the 5 minutes ran out"
+                break
             hist += [{"role": "user", "content": "(screenshot)"}, {"role": "assistant", "content": txt}]
             thought = re.sub(r"\s+", " ", TOOL_RE.sub("", re.sub(r"\[\[\s*DONE.*?\]\]", "", txt, flags=re.S | re.I))).strip()
             if thought:
                 js("onSys(%s)" % json.dumps("\U0001F3AE " + thought[:140]))
-            for name, arg in TOOL_RE.findall(txt)[:4]:
-                if name.upper() in CONTROL or name.upper() == "WAIT":
-                    tool_exec(name, arg)
+            acts = [(n, a) for n, a in TOOL_RE.findall(txt) if n.upper() in CONTROL or n.upper() == "WAIT"][:4]
+            for name, arg in acts:
+                if S.get("stop") or _f12():
+                    break
+                tool_exec(name, arg)
             d = re.search(r"\[\[\s*DONE\s*:?\s*(.*?)\]\]", txt, re.S | re.I)
             if d:
                 result = d.group(1).strip() or "done"
+                break
+            sig = "|".join("%s:%s" % (n.upper(), a.strip().lower()) for n, a in acts)
+            recent = (recent + [sig])[-3:]
+            idle = idle + 1 if not acts else 0
+            if idle >= 3 or (sig and len(recent) == 3 and len(set(recent)) == 1):
+                result = "I got stuck doing the same thing, so I stopped"
                 break
             time.sleep(0.4)
         else:
@@ -1340,7 +1398,10 @@ def play_loop(goal):
     except Exception as e:
         result = "error: %s%s" % (e, " (this model may not support images)" if "400" in str(e) else "")
     finally:
+        stopped = bool(S.get("stop")) or _f12()
         S["playing"], S["stop"], TRUST[0] = False, False, 0
+    if stopped:
+        return
     try:
         for _ in range(30):
             if not S["busy"]:
@@ -1408,8 +1469,10 @@ def worker(model, user_text, imgs=None, auto=False):
         elif imgs and hist:
             hist = hist[:-1] + [dict(hist[-1], images=imgs)]
         sysmsg = build_system("" if auto else user_text)
-        lim = 3
+        lim, full = 3, ""
         for step in range(13):
+            if S.get("stop"):
+                break
             msgs = [{"role": "system", "content": sysmsg}] + hist
             body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
                     "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
@@ -1417,6 +1480,8 @@ def worker(model, user_text, imgs=None, auto=False):
             full, buf, t0 = "", "", time.time()
             with urllib.request.urlopen(req, timeout=300) as r:
                 for line in r:
+                    if S.get("stop"):
+                        break
                     if not line.strip():
                         continue
                     j = json.loads(line)
@@ -1431,6 +1496,8 @@ def worker(model, user_text, imgs=None, auto=False):
                         S["tps"] = j["eval_count"] / (j["eval_duration"] / 1e9)
             if buf and not auto:
                 js("onTok(%s)" % json.dumps(buf))
+            if S.get("stop"):
+                break
             blocks = BLOCK_RE.findall(full) if step < lim else []
             pers = PERSONA_RE.findall(full) if step < lim else []
             pys = PY_RE.findall(full) if step < lim else []
@@ -1936,8 +2003,15 @@ class Api:
         except Exception:
             return []
 
+    def stop_all(self):
+        stop_all()
+        return True
+
     def model_action(self, model, load):
         try:
+            if not load and (S.get("playing") or S["busy"]):
+                unload_now()
+                return ""
             http_json(OLLAMA + "/api/generate", {"model": model, "keep_alive": keep_alive() if load else 0,
                       "options": {"num_ctx": int(CFG["num_ctx"])}},
                       timeout=300)
@@ -1947,20 +2021,20 @@ class Api:
             return str(e)
 
     def send(self, text, model="", images=None):
-        if (text or "").strip().lower() == "/stop":
-            S["stop"] = bool(S.get("playing"))
-            TRUST[0] = 0
-            for w in list(ASK.values()):
-                w[1] = "deny"
-                w[0].set()
-            js("onSys('Stopped. She has no control of your PC now.')")
+        t = (text or "").strip()
+        if STOP_RE.fullmatch(t):
+            stop_all()
+            return True
+        if t.lower() in ("/unload", "/sleep"):
+            if S.get("playing") or S["busy"]:
+                threading.Thread(target=lambda: (unload_now(), js("onSys('Unloaded. She is asleep.')")), daemon=True).start()
+            else:
+                threading.Thread(target=bye_and_unload, args=("", True), daemon=True).start()
             return True
         if S.get("playing"):
-            js("onSys('She is playing right now. Type /stop to take her back.')")
+            js("onSys('She is playing right now. Type stop, press F12 or hit the Stop button to take her back.')")
             return False
-        if (text or "").strip().lower() in ("/unload", "/sleep"):
-            threading.Thread(target=bye_and_unload, args=("", True), daemon=True).start()
-            return True
+        S["stop"] = False
         if S["busy"]:
             return False
         text = (text or "").strip()
@@ -2381,7 +2455,7 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
   <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (you can also paste or drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
   <textarea id="in" rows="1" placeholder="Message..."></textarea>
   <button class="btn" id="bscr" title="Share your screen with her">&#128065; Screen</button><button class="btn" id="bquiet" title="Quiet mode: she won't talk on her own">&#128263; Quiet</button>
-  <button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
+  <button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632; Stop</button><button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
  <section class="view" id="v-pers"><h2>Personality</h2>
   <div class="tools" id="slots" style="flex-wrap:wrap;gap:6px"></div>
   <div class="tools"><input class="in" id="pname" placeholder="Name"><input class="in" id="pgender" list="genders" placeholder="Gender / sex">
@@ -2444,7 +2518,7 @@ function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.t
  if(k==='bot'&&SP.idle){const r=document.createElement('div');r.className='brow';const i=document.createElement('img');i.className='mav';i.src=SP.idle;r.append(i,d);$('#log').appendChild(r)}
  else $('#log').appendChild(d);scroll();return d}
 const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
-function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||busy)return;
+function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=()=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace()};
@@ -2520,7 +2594,7 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  FIELDS.forEach(([k,l])=>{const r=document.createElement('div');r.className='row';r.innerHTML=`<span>${l}</span><input class="in" id="s_${k}" style="width:${STR.includes(k)?260:110}px">`;$('#fields').appendChild(r);$('#s_'+k).value=CFG[k]});
  $('#ssave').onclick=()=>{const p={};FIELDS.forEach(([k])=>{const v=$('#s_'+k).value.trim();p[k]=STR.includes(k)?v:Number(v)});
   if(FIELDS.some(([k])=>!STR.includes(k)&&isNaN(p[k]))){toast('Numbers only in the numeric fields');return}Object.assign(CFG,p);A().save_cfg(p);toast('Settings saved')};
- $('#bsend').onclick=send;$('#bclr').onclick=()=>{A().clear();$('#log').innerHTML=''};
+ $('#bsend').onclick=send;$('#bstop').onclick=()=>A().stop_all();$('#bclr').onclick=()=>{A().clear();$('#log').innerHTML=''};
  $('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
  $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,140)+'px'};
  $('#bref').onclick=refreshModels;$('#bload').onclick=()=>act(true);$('#bunl').onclick=()=>act(false);
@@ -2595,7 +2669,7 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
  <div id="pend"></div>
  <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (or paste / drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
  <textarea id="in" rows="1" placeholder="Message..."></textarea>
- <button class="btn" id="bscr" title="Share your screen with her">&#128065;</button><button class="btn" id="bquiet" title="Quiet mode">&#128263;</button><button class="btn pri" id="bsend">&#10148;</button></div>
+ <button class="btn" id="bscr" title="Share your screen with her">&#128065;</button><button class="btn" id="bquiet" title="Quiet mode">&#128263;</button><button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632;</button><button class="btn pri" id="bsend">&#10148;</button></div>
 </div>
 <script>
 const $=s=>document.querySelector(s),A=()=>window.pywebview.api;
@@ -2608,7 +2682,7 @@ const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1
 function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
 async function openPanel(){if(opened)return;opened=true;$('#av').classList.remove('unread');await A().mini_open(true);requestAnimationFrame(()=>document.body.classList.add('open'));setTimeout(scroll,60);armClose()}
 function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
-function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||busy)return;
+function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,'',im);armClose()}
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=auto=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();if(auto===true)openPanel()};
@@ -2642,7 +2716,7 @@ async function init(){const b=await A().boot();CFG=b.cfg;const r=document.docume
  document.addEventListener('mouseup',e=>{if(dn&&!drag&&e.button===0){opened?closePanel():openPanel()}dn=null;drag=false});
  av.addEventListener('contextmenu',e=>{e.preventDefault();A().show_main()});
  $('#mx').onclick=closePanel;$('#mopen').onclick=()=>A().show_main();$('#mquit').onclick=()=>A().quit_app();
- $('#bsend').onclick=send;$('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
+ $('#bsend').onclick=send;$('#bstop').onclick=()=>A().stop_all();$('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
  $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,90)+'px'};miniShape()}
 window.addEventListener('pywebviewready',init);
 </script></body></html>"""
@@ -2786,5 +2860,6 @@ if __name__ == "__main__":
     threading.Thread(target=auto_loop, daemon=True).start()
     threading.Thread(target=smart_loop, daemon=True).start()
     threading.Thread(target=reminder_loop, daemon=True).start()
+    threading.Thread(target=hotkey_loop, daemon=True).start()
     threading.Thread(target=mini_top_loop, daemon=True).start()
     webview.start(style_titlebar)
