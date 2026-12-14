@@ -4,6 +4,7 @@ import urllib.error, urllib.request, webbrowser
 from datetime import datetime
 import base64, io
 import random
+os.environ["WEBVIEW2_DEFAULT_BACKGROUND_COLOR"] = "00000000"  # transparent webview (mini window)
 import psutil
 import webview
 from webview.window import FixPoint
@@ -428,15 +429,40 @@ def find_icon():
 
 
 def icon_assets():
-    """Returns (data-url for the in-app logo, .ico path for the window/taskbar), or ('', '')."""
-    f = find_icon()
-    if not f or Image is None:
+    """Returns (data-url for the in-app logo, .ico path for the window/taskbar), or ('', '').
+    Uses the Idle face sprite; falls back to icon.png."""
+    if Image is None:
         return "", ""
+    im = None
     try:
-        im = Image.open(f).convert("RGBA")
-        w, h = im.size
-        m = min(w, h)
-        im = im.crop(((w - m) // 2, (h - m) // 2, (w + m) // 2, (h + m) // 2))  # centre square
+        d = os.path.join(DATA, "sprites")
+        for n in os.listdir(d) if os.path.isdir(d) else []:
+            if os.path.splitext(n)[0].lower().replace(" ", "_") in ("idle", "idle_neutral", "neutral"):
+                t = Image.open(os.path.join(d, n)).convert("RGBA")
+                t.thumbnail((512, 512), Image.LANCZOS)
+                t = _transparent(t)
+                bb = t.getbbox()
+                if bb:
+                    t = t.crop(bb)
+                    m = max(t.size)
+                    sq = Image.new("RGBA", (m, m), (0, 0, 0, 0))
+                    sq.alpha_composite(t, ((m - t.width) // 2, (m - t.height) // 2))
+                    im = sq
+                break
+    except Exception:
+        im = None
+    if im is None:
+        f = find_icon()
+        if not f:
+            return "", ""
+        try:
+            im = Image.open(f).convert("RGBA")
+            w, h = im.size
+            m = min(w, h)
+            im = im.crop(((w - m) // 2, (h - m) // 2, (w + m) // 2, (h + m) // 2))
+        except Exception:
+            return "", ""
+    try:
         buf = io.BytesIO()
         im.resize((96, 96), Image.LANCZOS).save(buf, "PNG")
         url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
@@ -903,7 +929,7 @@ input[type=range]{accent-color:var(--a);width:180px}
 .thumb{display:block;max-height:120px;max-width:240px;border-radius:10px;margin-top:6px}
 .brow{display:flex;gap:10px;align-items:flex-start;margin:8px 0}
 .brow .msg{margin:0}
-.mav{width:40px;height:40px;flex:none;border-radius:50%;object-fit:cover;object-position:50% 30%;background:rgba(255,255,255,.07);border:1px solid var(--line)}
+.mav{width:64px;height:64px;flex:none;border-radius:50%;object-fit:cover;object-position:50% 30%;background:rgba(255,255,255,.07);border:1px solid var(--line)}
 .msg{max-width:78%;width:fit-content;padding:10px 14px;border-radius:18px;margin:8px 0;white-space:pre-wrap;user-select:text;animation:in .25s;word-break:break-word}
 @keyframes in{from{opacity:0;transform:translateY(6px)}}
 .msg.user{margin-left:auto;background:linear-gradient(135deg,color-mix(in srgb,var(--a) 45%,transparent),color-mix(in srgb,var(--a2) 35%,transparent));border:1px solid var(--line)}
@@ -939,7 +965,7 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 </style></head><body>
 <div class="bg"><div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div></div>
 <header class="top pywebview-drag-region">
- <div class="brand pywebview-drag-region"><span class="logo" id="logo"></span>Companion <small id="ver"></small></div>
+ <div class="brand pywebview-drag-region"><span class="logo" id="logo"></span>Marceline <small id="ver"></small></div>
  <select id="model" class="sel"></select>
  <button class="btn" id="bref" title="Refresh models">&#10227;</button>
  <button class="btn" id="bload">Load</button><button class="btn" id="bunl">Unload</button>
@@ -1157,7 +1183,7 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
 </style></head><body>
 <div id="av" class="pywebview-drag-region" title="Click: chat. Drag: move. Right-click: open the app"><div class="bub plain"><img id="bubi" alt=""><div class="d"><i></i><i></i><i></i></div></div><img id="avi" alt=""><span class="dot"></span></div>
 <div id="panel">
- <div id="head"><span>Companion</span><span class="sp"></span><button class="ib" id="mopen" title="Open the app">&#9635;</button><button class="ib" id="mquit" title="Quit Companion">&#9211;</button><button class="ib" id="mx" title="Close chat">&#10005;</button></div>
+ <div id="head"><span>Marceline</span><span class="sp"></span><button class="ib" id="mopen" title="Open the app">&#9635;</button><button class="ib" id="mquit" title="Quit Marceline">&#9211;</button><button class="ib" id="mx" title="Close chat">&#10005;</button></div>
  <div id="log"></div>
  <div id="pend"></div>
  <div class="bar"><button class="btn" id="battach" title="Send an image (or paste / drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
@@ -1204,13 +1230,13 @@ def style_titlebar():
     time.sleep(1.5)
     try:
         u = ctypes.windll.user32
-        hwnd = u.FindWindowW(None, "Companion")
+        hwnd = u.FindWindowW(None, "Marceline")
         if ICON_ICO and hwnd:
             for kind, size in ((1, 32), (0, 16)):  # ICON_BIG, ICON_SMALL
                 h = u.LoadImageW(None, ICON_ICO, 1, size, size, 0x10)
                 if h:
                     u.SendMessageW(hwnd, 0x80, kind, h)  # WM_SETICON
-        mh = u.FindWindowW(None, "Companion mini")
+        mh = u.FindWindowW(None, "Marceline mini")
         if mh:  # keep the floating face out of the taskbar / alt-tab
             ex = u.GetWindowLongW(mh, -20)
             u.SetWindowLongW(mh, -20, (ex | 0x80) & ~0x40000)
@@ -1234,11 +1260,11 @@ if __name__ == "__main__":
         sw, sh = ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1)
     except Exception:
         sw, sh = 1920, 1080
-    W = webview.create_window("Companion", html=HTML, js_api=Api(), width=1120, height=740,
+    W = webview.create_window("Marceline", html=HTML, js_api=Api(), width=1120, height=740,
                               min_size=(860, 560), background_color="#0b0b14",
                               frameless=True, easy_drag=False)
     W.events.closing += _on_main_closing
-    M = webview.create_window("Companion mini", html=MINI_HTML, js_api=Api(), width=MINI_SHUT[0],
+    M = webview.create_window("Marceline mini", html=MINI_HTML, js_api=Api(), width=MINI_SHUT[0],
                               height=MINI_SHUT[1], x=max(0, sw - MINI_SHUT[0] - 30), y=max(0, sh - MINI_SHUT[1] - 90),
                               min_size=(100, 100), frameless=True, easy_drag=False, transparent=True, on_top=True,
                               shadow=False)
