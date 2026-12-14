@@ -935,7 +935,7 @@ def download(url):
     kill = f'taskkill /f /im "{os.path.basename(cur)}" >nul 2>&1\n' if FROZEN else ""
     write(bat, f'''@echo off
 set /a n=0
-ping -n 4 127.0.0.1 >nul
+ping -n 9 127.0.0.1 >nul
 {kill}:retry
 ping -n 2 127.0.0.1 >nul
 move /y "{dest}" "{cur}" >nul 2>&1
@@ -1268,7 +1268,11 @@ class Api:
             return
         try:
             w, h = MINI_OPEN if opened else MINI_SHUT
+            mini_noactivate(not opened)  # chat open: she may take focus so you can type
             M.resize(w, h, FixPoint.SOUTH | FixPoint.EAST)
+            if opened:
+                u = ctypes.windll.user32
+                u.SetForegroundWindow(u.FindWindowW(None, "Marceline mini"))
             if opened and M.x < 0:
                 M.move(0, M.y)
         except Exception:
@@ -1279,6 +1283,35 @@ class Api:
         if w:
             w[1] = bool(ok)
             w[0].set()
+
+    def mini_shape(self, data):
+        """Cuts the mini window to the face (and bubble / chat panel) so only those pixels exist and take clicks."""
+        try:
+            u, g = ctypes.windll.user32, ctypes.windll.gdi32
+
+            class RC(ctypes.Structure):
+                _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
+            h = u.FindWindowW(None, "Marceline mini")
+            rc = RC()
+            u.GetClientRect(h, ctypes.byref(rc))
+            k = rc.r / max(1.0, float(data["iw"]))
+            rgn = g.CreateRectRgn(0, 0, 0, 0)
+            for sh in data["s"]:
+                if sh[0] == "m":
+                    for y, x, w in sh[1]:
+                        t = g.CreateRectRgn(int(x * k), int(y * k), int((x + w) * k) + 1, int((y + 1) * k) + 1)
+                        g.CombineRgn(rgn, rgn, t, 2)
+                        g.DeleteObject(t)
+                else:
+                    _, x, y, w, hh, r = sh
+                    t = g.CreateRoundRectRgn(int(x * k), int(y * k), int((x + w) * k) + 1, int((y + hh) * k) + 1,
+                                             int(2 * r * k), int(2 * r * k))
+                    g.CombineRgn(rgn, rgn, t, 2)
+                    g.DeleteObject(t)
+            u.SetWindowRgn(h, rgn, True)
+        except Exception:
+            pass
+        return True
 
     def mini_drag(self):
         """Moves the floating face while the left mouse button is held (called by the page after a small drag)."""
@@ -1753,8 +1786,7 @@ MINI_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{height:100%;overflow:hidden;background:transparent!important;color:var(--text);font:13.5px/1.4 "Segoe UI Variable","Segoe UI",system-ui,sans-serif}
 button,textarea{font:inherit;color:inherit}
 #av{position:fixed;right:6px;bottom:6px;width:120px;height:120px;cursor:grab;user-select:none}
-#av img#avi{width:100%;height:100%;object-fit:contain;pointer-events:none;filter:drop-shadow(0 6px 14px rgba(0,0,0,.55));animation:bob 4.5s ease-in-out infinite;transition:transform .2s}
-#av.talk img#avi{animation:none;transform:translateY(-2px) scale(1.03)}
+#av img#avi{width:100%;height:100%;object-fit:contain;pointer-events:none}
 @keyframes bob{50%{transform:translateY(-3px)}}
 #av .dot{position:absolute;top:6px;right:6px;width:14px;height:14px;border-radius:50%;background:linear-gradient(135deg,var(--a),var(--a2));border:2px solid #0b0b14;display:none;pointer-events:none}
 #av.unread .dot{display:block}
@@ -1827,6 +1859,22 @@ window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.te
 window.onDone=p=>{mood=p.mood||'';if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};if(botEl){botEl.classList.remove('typing');botEl.textContent=p.text}
  busy=false;setTimeout(setFace,400);if(!opened)$('#av').classList.add('unread');armClose()};
 window.onErr=e=>{busy=false;setFace();if(!botEl)return;botEl.classList.remove('typing');botEl.textContent='⚠ '+e};
+let shT=0,shSig='';
+function shape(){clearTimeout(shT);shT=setTimeout(doShape,60)}
+function doShape(){const iw=innerWidth,ih=innerHeight,S=[],im=$('#avi'),avE=$('#av'),av=avE.getBoundingClientRect(),bub=document.querySelector('#av .bub'),
+ bOn=bub&&getComputedStyle(bub).display!=='none',open=document.body.classList.contains('open'),un=avE.classList.contains('unread');
+ const sig=[iw,ih,bOn,open,un,im.src.length,im.src.slice(-24)].join('|');if(sig===shSig)return;shSig=sig;let ok=false;
+ try{if(im.naturalWidth){const w=Math.round(av.width),h=Math.round(av.height),sc=Math.min(w/im.naturalWidth,h/im.naturalHeight),dw=Math.round(im.naturalWidth*sc),dh=Math.round(im.naturalHeight*sc),ox=Math.round(av.left+(w-dw)/2),oy=Math.round(av.top+(h-dh)/2);
+  const c=document.createElement('canvas');c.width=dw;c.height=dh;const g=c.getContext('2d',{willReadFrequently:true});g.drawImage(im,0,0,dw,dh);const d=g.getImageData(0,0,dw,dh).data,runs=[];
+  for(let y=0;y<dh;y++){let x=0;while(x<dw){while(x<dw&&d[(y*dw+x)*4+3]<30)x++;const s=x;while(x<dw&&d[(y*dw+x)*4+3]>=30)x++;if(x>s)runs.push([oy+y,ox+s,x-s])}}
+  if(runs.length){S.push(['m',runs]);ok=true}}}catch(e){}
+ if(!ok)S.push(['r',av.left,av.top,av.width,av.height,40]);
+ if(bOn){const r=bub.getBoundingClientRect();S.push(['r',r.left,r.top,r.width,r.height,12])}
+ if(un)S.push(['r',av.right-20,av.top+6,14,14,7]);
+ if(open)S.push(['r',iw-458,ih-430,326,422,20]);
+ A().mini_shape({iw:iw,s:S})}
+function miniShape(){const o=new MutationObserver(shape);o.observe($('#av'),{attributes:true,attributeFilter:['class']});o.observe(document.body,{attributes:true,attributeFilter:['class']});
+ $('#avi').addEventListener('load',shape);window.addEventListener('resize',()=>{shSig='';shape()});shape();setTimeout(()=>{shSig='';shape()},1500)}
 async function init(){const b=await A().boot();CFG=b.cfg;const r=document.documentElement.style;r.setProperty('--a',CFG.ui.a||'#a78bfa');r.setProperty('--a2',CFG.ui.a2||'#f472b6');
  scr=b.flags.screen;wireShared();updFlags();initFace();
  setInterval(async()=>{try{asleep=!(await A().loaded())}catch(e){asleep=true}},3000);
@@ -1837,7 +1885,7 @@ async function init(){const b=await A().boot();CFG=b.cfg;const r=document.docume
  av.addEventListener('contextmenu',e=>{e.preventDefault();A().show_main()});
  $('#mx').onclick=closePanel;$('#mopen').onclick=()=>A().show_main();$('#mquit').onclick=()=>A().quit_app();
  $('#bsend').onclick=send;$('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
- $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,90)+'px'}}
+ $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,90)+'px'};miniShape()}
 window.addEventListener('pywebviewready',init);
 </script></body></html>"""
 MINI_HTML = MINI_HTML.replace("//FACE//", FACE_JS).replace("//SHARED//", SHARED_JS)
@@ -1852,8 +1900,32 @@ def _ui(form, fn):
         fn()
 
 
+def mini_noactivate(on):
+    """While the face is just a face, clicking it must not pull focus out of a game."""
+    try:
+        u = ctypes.windll.user32
+        h = u.FindWindowW(None, "Marceline mini")
+        ex = u.GetWindowLongW(h, -20)
+        u.SetWindowLongW(h, -20, (ex | 0x08000000) if on else (ex & ~0x08000000))
+    except Exception:
+        pass
+
+
+def mini_top_loop():
+    """Keeps the face above everything, including borderless fullscreen games."""
+    u = ctypes.windll.user32
+    while not QUIT[0]:
+        time.sleep(1.5)
+        try:
+            h = u.FindWindowW(None, "Marceline mini")
+            if h and u.IsWindowVisible(h):
+                u.SetWindowPos(h, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        except Exception:
+            pass
+
+
 def _mini_fix():
-    """Mini window: real transparency (colour key) + no taskbar button."""
+    """Mini window: no taskbar button, never steals focus while closed (it is shaped to the face by Api.mini_shape)."""
     for _ in range(40):
         try:
             f = M.native
@@ -1863,9 +1935,10 @@ def _mini_fix():
 
                 def go():
                     f.ShowInTaskbar = False
-                    f.BackColor = key
-                    f.TransparencyKey = key
+                    f.TransparencyKey = Color.Empty
+                    f.BackColor = Color.FromArgb(16, 14, 28)
                 _ui(f, go)
+                mini_noactivate(True)
                 return
         except Exception:
             pass
@@ -1946,7 +2019,7 @@ if __name__ == "__main__":
     W.events.closing += _on_main_closing
     M = webview.create_window("Marceline mini", html=MINI_HTML, js_api=Api(), width=MINI_SHUT[0],
                               height=MINI_SHUT[1], x=max(0, sw - MINI_SHUT[0] - 30), y=max(0, sh - MINI_SHUT[1] - 90),
-                              min_size=(100, 100), frameless=True, easy_drag=False, transparent=True, on_top=True,
+                              min_size=(100, 100), frameless=True, easy_drag=False, transparent=False, background_color="#100e1c", on_top=True,
                               shadow=False)
     sess_start()
     atexit.register(sess_end)
@@ -1954,4 +2027,5 @@ if __name__ == "__main__":
     threading.Thread(target=sess_background, daemon=True).start()
     threading.Thread(target=auto_loop, daemon=True).start()
     threading.Thread(target=smart_loop, daemon=True).start()
+    threading.Thread(target=mini_top_loop, daemon=True).start()
     webview.start(style_titlebar)
