@@ -6,7 +6,7 @@ import psutil
 import webview
 
 APP_VERSION = "0.1.0"
-DEFAULT_REPO = "Marshall-ly/Companion"
+DEFAULT_REPO = "MarshalI-ly/Companion"
 ASSET_NAME = "Companion.exe"
 OLLAMA = "http://localhost:11434"
 UA = {"User-Agent": "CompanionApp", "Content-Type": "application/json"}
@@ -52,7 +52,7 @@ except ValueError:
     _c = {}
 CFG = {**DEFAULTS, **_c}
 CFG["ui"] = {**DEFAULTS["ui"], **(_c.get("ui") or {})}
-if CFG["repo"] == "MarshalI-ly/local-companion":
+if CFG["repo"] in ("MarshalI-ly/local-companion", "Marshall-ly/Companion"):
     CFG["repo"] = DEFAULT_REPO
 if not os.path.exists(os.path.join(MEM_DIR, "core.md")):
     write(os.path.join(MEM_DIR, "core.md"), "# Core memory (always loaded)\n")
@@ -82,7 +82,6 @@ def load_personas():
 P = load_personas()
 save_personas()
 PROCS = {}
-psutil.cpu_percent(None)  # first call only starts the measurement
 
 
 def persona():
@@ -194,7 +193,7 @@ def worker(model, user_text):
     full, buf, t0 = "", "", time.time()
     try:
         msgs = [{"role": "system", "content": build_system(user_text)}] + S["msgs"][-int(CFG["history_msgs"]):]
-        body = {"model": model, "messages": msgs, "stream": True, "keep_alive": keep_alive(),
+        body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
                 "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
         req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), UA)
         with urllib.request.urlopen(req, timeout=300) as r:
@@ -283,7 +282,8 @@ class Api:
 
     def model_action(self, model, load):
         try:
-            http_json(OLLAMA + "/api/generate", {"model": model, "keep_alive": keep_alive() if load else 0},
+            http_json(OLLAMA + "/api/generate", {"model": model, "keep_alive": keep_alive() if load else 0,
+                      "options": {"num_ctx": int(CFG["num_ctx"])}},
                       timeout=300)
             S["last"] = time.time()
             return ""
@@ -366,7 +366,7 @@ class Api:
         if full:
             vm = psutil.virtual_memory()
             mine = model_usage()
-            pc = {"cpu": psutil.cpu_percent(None), "used": (vm.total - vm.available) / 2**30,
+            pc = {"cpu": psutil.cpu_percent(0.3), "used": (vm.total - vm.available) / 2**30,
                   "total": vm.total / 2**30}
         return {"up": up, "mine": mine, "pc": pc, "gpu": gpu_stats() if full else None, "tps": S["tps"], "idle": int(time.time() - S["last"]),
                 "base": BASE, "ps": [{"name": m["name"], "vram": m.get("size_vram", 0) / 2**30,
