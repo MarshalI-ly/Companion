@@ -1,7 +1,5 @@
 @echo off
-pip install pyinstaller
-pyinstaller --onefile --noconsole --name Companion companion.py
+pip install pyinstaller -r requirements.txt
+pyinstaller --onefile --noconsole --name Companion --collect-all webview --collect-all pythonnet --collect-all clr_loader --hidden-import clr companion.py
 if exist "..\private" copy /y dist\Companion.exe "..\private\Companion.exe"
-echo.
-echo Done. Exe copied to the private folder.
 pause

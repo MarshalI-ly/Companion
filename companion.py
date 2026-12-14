@@ -1,15 +1,12 @@
-"""Companion Control Panel - local Ollama frontend.
-Chat, personality editor (with version history), memory folder, live monitor,
-and a GitHub-release self-updater. Only needs Python's standard library."""
-import json, os, queue, re, subprocess, sys, threading, time
+"""Companion - local Ollama control panel (pywebview UI, Marshall Music style)."""
+import ctypes, json, os, re, subprocess, sys, threading, time
 import urllib.error, urllib.request, webbrowser
 from datetime import datetime
-import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+import webview
 
 APP_VERSION = "0.1.0"
-DEFAULT_REPO = "MarshalI-ly/local-companion"   # change in Settings tab
-ASSET_NAME = "Companion.exe"                   # file you attach to each GitHub release
+DEFAULT_REPO = "Marshall-ly/Companion"
+ASSET_NAME = "Companion.exe"
 OLLAMA = "http://localhost:11434"
 UA = {"User-Agent": "CompanionApp", "Content-Type": "application/json"}
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -22,8 +19,6 @@ CFG_FILE = os.path.join(BASE, "config.json")
 for _d in (MEM_DIR, HIST_DIR, TOOLS_DIR):
     os.makedirs(_d, exist_ok=True)
 
-BG, FG, PANEL, ACC = "#1b1c22", "#e8e8ee", "#24262e", "#7c8cff"
-
 DEFAULT_PERSONALITY = """You are a companion AI running locally on the user's PC.
 Name: (give yourself one)
 Personality: (describe it here - tone, humor, how you talk, how you treat the user)
@@ -31,8 +26,10 @@ Rules: (anything you must always / never do)
 
 Edit this file in the Personality tab to change who you are."""
 
-DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8,
-            "history_msgs": 20, "repo": DEFAULT_REPO}
+DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
+            "repo": DEFAULT_REPO,
+            "ui": {"theme": "silk", "a": "#a78bfa", "a2": "#f472b6", "blur": 24,
+                   "glow": True, "compact": False, "stats": True}}
 SAVE_RE = re.compile(r"\[\[\s*SAVE\s+([^:\]]+?)\s*:\s*(.+?)\]\]", re.S | re.I)
 
 
@@ -50,18 +47,27 @@ def write(p, s):
 
 
 try:
-    CFG = {**DEFAULTS, **json.loads(read(CFG_FILE) or "{}")}
+    _c = json.loads(read(CFG_FILE) or "{}")
 except ValueError:
-    CFG = dict(DEFAULTS)
+    _c = {}
+CFG = {**DEFAULTS, **_c}
+CFG["ui"] = {**DEFAULTS["ui"], **(_c.get("ui") or {})}
+if CFG["repo"] == "MarshalI-ly/local-companion":
+    CFG["repo"] = DEFAULT_REPO
 if not os.path.exists(PERS_FILE):
     write(PERS_FILE, DEFAULT_PERSONALITY)
 if not os.path.exists(os.path.join(MEM_DIR, "core.md")):
     write(os.path.join(MEM_DIR, "core.md"), "# Core memory (always loaded)\n")
 
+S = {"msgs": [], "busy": False, "tps": None, "last": time.time()}
+W = None
 
-def set_cfg(**kw):
-    CFG.update(kw)
-    write(CFG_FILE, json.dumps(CFG, indent=2))
+
+def js(code):
+    try:
+        W.evaluate_js(code)
+    except Exception:
+        pass
 
 
 def http_json(url, data=None, timeout=10):
@@ -108,9 +114,7 @@ def build_system(user_text):
     words = set(re.findall(r"[a-z0-9]{4,}", user_text.lower()))
     notes = []
     for stem in files:
-        if stem == "core":
-            continue
-        if words & set(re.findall(r"[a-z0-9]{4,}", stem.replace("_", " "))):
+        if stem != "core" and words & set(re.findall(r"[a-z0-9]{4,}", stem.replace("_", " "))):
             notes.append(f"## {stem}\n" + read(os.path.join(MEM_DIR, stem + ".md"))[-1500:])
         if len(notes) >= 4:
             break
@@ -124,435 +128,61 @@ def build_system(user_text):
             + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else ""))
 
 
-class App(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.title(f"Companion Control Panel v{APP_VERSION}")
-        self.geometry("1000x700")
-        self.minsize(780, 540)
-        self.configure(bg=BG)
-        self.q = queue.Queue()
-        self.msgs, self.busy, self.tps, self.last_act = [], False, None, time.time()
-        self.mem_cur = None
-        s = ttk.Style(self)
-        s.theme_use("clam")
-        s.configure(".", background=BG, foreground=FG, fieldbackground=PANEL, bordercolor=PANEL)
-        s.configure("TNotebook.Tab", padding=(14, 6), background=PANEL, foreground=FG)
-        s.map("TNotebook.Tab", background=[("selected", ACC)], foreground=[("selected", "#fff")])
-        s.configure("TButton", background=PANEL, padding=6)
-        s.map("TButton", background=[("active", ACC)])
-        self.header()
-        nb = ttk.Notebook(self)
-        nb.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        for name, fn in (("Chat", self.tab_chat), ("Personality", self.tab_pers), ("Memory", self.tab_mem),
-                         ("Monitor", self.tab_mon), ("Settings", self.tab_set)):
-            f = ttk.Frame(nb, padding=8)
-            nb.add(f, text=name)
-            fn(f)
-        self.after(40, self.poll)
-        threading.Thread(target=self.monitor_loop, daemon=True).start()
-        self.refresh_models()
+def worker(model, user_text):
+    full, buf, t0 = "", "", time.time()
+    try:
+        msgs = [{"role": "system", "content": build_system(user_text)}] + S["msgs"][-int(CFG["history_msgs"]):]
+        body = {"model": model, "messages": msgs, "stream": True, "keep_alive": keep_alive(),
+                "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
+        req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), UA)
+        with urllib.request.urlopen(req, timeout=300) as r:
+            for line in r:
+                if not line.strip():
+                    continue
+                j = json.loads(line)
+                tok = j.get("message", {}).get("content", "")
+                if tok:
+                    full += tok
+                    buf += tok
+                    if time.time() - t0 > 0.04:
+                        js("onTok(%s)" % json.dumps(buf))
+                        buf, t0 = "", time.time()
+                if j.get("done") and j.get("eval_count") and j.get("eval_duration"):
+                    S["tps"] = j["eval_count"] / (j["eval_duration"] / 1e9)
+        if buf:
+            js("onTok(%s)" % json.dumps(buf))
+    except Exception as e:
+        S["busy"] = False
+        js("onErr(%s)" % json.dumps(str(e)))
+        return
+    clean = SAVE_RE.sub("", full).strip()
+    saved = [save_memory(n, t) for n, t in SAVE_RE.findall(full)]
+    S["msgs"].append({"role": "assistant", "content": clean})
+    S["last"], S["busy"] = time.time(), False
+    js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"]}))
 
-    # ---------- helpers ----------
-    def ui(self, fn):
-        self.q.put(fn)
 
-    def poll(self):
-        try:
+def download(url):
+    dest = os.path.join(BASE, "Companion_new.exe")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "CompanionApp"}),
+                                    timeout=60) as r, open(dest, "wb") as f:
+            total, got = int(r.headers.get("Content-Length") or 0), 0
             while True:
-                item = self.q.get_nowait()
-                if isinstance(item, tuple):
-                    self.append(item[1], "bot")
-                else:
-                    item()
-        except queue.Empty:
-            pass
-        self.after(40, self.poll)
-
-    def txt(self, parent):
-        fr = ttk.Frame(parent)
-        t = tk.Text(fr, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", wrap="word",
-                    padx=8, pady=6, font=("Segoe UI", 10), undo=True)
-        sb = ttk.Scrollbar(fr, command=t.yview)
-        t.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        t.pack(side="left", fill="both", expand=True)
-        t.frame = fr
-        return t
-
-    # ---------- header ----------
-    def header(self):
-        h = ttk.Frame(self)
-        h.pack(fill="x", padx=8, pady=8)
-        ttk.Label(h, text="Model:").pack(side="left")
-        self.model_var = tk.StringVar(value=CFG["model"])
-        self.model_box = ttk.Combobox(h, textvariable=self.model_var, width=26, state="readonly")
-        self.model_box.pack(side="left", padx=4)
-        self.model_box.bind("<<ComboboxSelected>>", lambda e: set_cfg(model=self.model_var.get()))
-        ttk.Button(h, text="Refresh", command=self.refresh_models).pack(side="left", padx=2)
-        ttk.Button(h, text="Load", command=lambda: self.model_action(True)).pack(side="left", padx=2)
-        ttk.Button(h, text="Unload", command=lambda: self.model_action(False)).pack(side="left", padx=2)
-        self.status = tk.StringVar(value="connecting...")
-        ttk.Label(h, textvariable=self.status).pack(side="left", padx=12)
-        ttk.Button(h, text="Check for updates", command=self.check_update).pack(side="right")
-
-    def refresh_models(self):
-        def run():
-            try:
-                names = [m["name"] for m in http_json(OLLAMA + "/api/tags", timeout=4).get("models", [])]
-                self.ui(lambda: self.set_models(names))
-            except Exception:
-                self.ui(lambda: self.status.set("Ollama not reachable - is it running?"))
-        threading.Thread(target=run, daemon=True).start()
-
-    def set_models(self, names):
-        self.model_box["values"] = names
-        if names and CFG["model"] not in names:
-            self.model_var.set(names[0])
-            set_cfg(model=names[0])
-
-    def model_action(self, load):
-        m = self.model_var.get()
-        if not m:
-            return
-
-        def run():
-            try:
-                http_json(OLLAMA + "/api/generate", {"model": m, "keep_alive": keep_alive() if load else 0},
-                          timeout=300)
-                self.last_act = time.time()
-            except Exception as e:
-                self.ui(lambda: messagebox.showerror("Ollama", str(e)))
-        self.status.set(("Loading " if load else "Unloading ") + m + "...")
-        threading.Thread(target=run, daemon=True).start()
-
-    # ---------- chat ----------
-    def tab_chat(self, f):
-        self.chat = self.txt(f)
-        self.chat.frame.pack(fill="both", expand=True)
-        self.chat.config(state="disabled")
-        self.chat.tag_config("user_l", foreground="#8fb4ff", font=("Segoe UI", 10, "bold"))
-        self.chat.tag_config("bot_l", foreground="#ffb86b", font=("Segoe UI", 10, "bold"))
-        self.chat.tag_config("sys", foreground="#7a7f90", font=("Segoe UI", 9, "italic"))
-        self.chat.tag_config("err", foreground="#ff6b6b")
-        row = ttk.Frame(f)
-        row.pack(fill="x", pady=(8, 0))
-        self.entry = tk.Entry(row, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=("Segoe UI", 11))
-        self.entry.pack(side="left", fill="x", expand=True, ipady=6)
-        self.entry.bind("<Return>", lambda e: self.send())
-        ttk.Button(row, text="Send", command=self.send).pack(side="left", padx=4)
-        ttk.Button(row, text="Clear", command=self.clear_chat).pack(side="left")
-
-    def append(self, s, tag=None):
-        self.chat.config(state="normal")
-        self.chat.insert("end", s, tag)
-        self.chat.config(state="disabled")
-        self.chat.see("end")
-
-    def clear_chat(self):
-        self.msgs = []
-        self.chat.config(state="normal")
-        self.chat.delete("1.0", "end")
-        self.chat.config(state="disabled")
-
-    def send(self):
-        text = self.entry.get().strip()
-        model = self.model_var.get()
-        if not text or self.busy:
-            return
-        if not model:
-            messagebox.showinfo("No model", "Pick a model first (is Ollama running?).")
-            return
-        self.entry.delete(0, "end")
-        self.append("You: ", "user_l")
-        self.append(text + "\n")
-        self.msgs.append({"role": "user", "content": text})
-        self.append("AI: ", "bot_l")
-        self.chat.mark_set("reply", "end-1c")
-        self.chat.mark_gravity("reply", "left")
-        self.busy = True
-        threading.Thread(target=self.worker, args=(model, text), daemon=True).start()
-
-    def worker(self, model, user_text):
-        full = ""
-        try:
-            msgs = [{"role": "system", "content": build_system(user_text)}] + self.msgs[-int(CFG["history_msgs"]):]
-            body = {"model": model, "messages": msgs, "stream": True, "keep_alive": keep_alive(),
-                    "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
-            req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), UA)
-            with urllib.request.urlopen(req, timeout=300) as r:
-                for line in r:
-                    if not line.strip():
-                        continue
-                    j = json.loads(line)
-                    tok = j.get("message", {}).get("content", "")
-                    if tok:
-                        full += tok
-                        self.q.put(("tok", tok))
-                    if j.get("done") and j.get("eval_count") and j.get("eval_duration"):
-                        self.tps = j["eval_count"] / (j["eval_duration"] / 1e9)
-        except Exception as e:
-            self.ui(lambda: self.fail(str(e)))
-            return
-        self.ui(lambda: self.finish(full))
-
-    def fail(self, e):
-        self.append(f"\n[error: {e}]\n", "err")
-        self.busy = False
-
-    def finish(self, full):
-        saves = SAVE_RE.findall(full)
-        clean = SAVE_RE.sub("", full).strip()
-        self.chat.config(state="normal")
-        self.chat.delete("reply", "end-1c")
-        self.chat.insert("end", clean + "\n")
-        for name, text in saves:
-            fn = save_memory(name, text)
-            self.chat.insert("end", f"[memory saved -> {fn}]\n", "sys")
-        self.chat.insert("end", "\n")
-        self.chat.config(state="disabled")
-        self.chat.see("end")
-        self.msgs.append({"role": "assistant", "content": clean})
-        self.busy = False
-        self.last_act = time.time()
-        if saves:
-            self.refresh_mem(self.mem_cur)
-
-    # ---------- personality ----------
-    def tab_pers(self, f):
-        bar = ttk.Frame(f)
-        bar.pack(fill="x", pady=(0, 6))
-        ttk.Button(bar, text="Save", command=self.save_pers).pack(side="left")
-        ttk.Label(bar, text="   Version history:").pack(side="left")
-        self.ver_var = tk.StringVar()
-        self.ver_box = ttk.Combobox(bar, textvariable=self.ver_var, width=34, state="readonly")
-        self.ver_box.pack(side="left", padx=4)
-        ttk.Button(bar, text="Restore selected", command=self.restore_pers).pack(side="left")
-        self.pers = self.txt(f)
-        self.pers.frame.pack(fill="both", expand=True)
-        self.pers.insert("1.0", read(PERS_FILE))
-        self.refresh_versions()
-
-    def write_pers(self, text):
-        old = read(PERS_FILE)
-        if old and old != text:
-            write(os.path.join(HIST_DIR, f"personality_{datetime.now():%Y%m%d_%H%M%S}.md"), old)
-        write(PERS_FILE, text)
-        self.refresh_versions()
-
-    def save_pers(self):
-        self.write_pers(self.pers.get("1.0", "end-1c"))
-        self.status.set("Personality saved")
-
-    def refresh_versions(self):
-        v = sorted((f for f in os.listdir(HIST_DIR) if f.startswith("personality_")), reverse=True)
-        self.ver_box["values"] = v
-
-    def restore_pers(self):
-        sel = self.ver_var.get()
-        if not sel:
-            return
-        text = read(os.path.join(HIST_DIR, sel))
-        self.write_pers(text)
-        self.pers.delete("1.0", "end")
-        self.pers.insert("1.0", text)
-        self.status.set("Restored " + sel)
-
-    # ---------- memory ----------
-    def tab_mem(self, f):
-        left = ttk.Frame(f)
-        left.pack(side="left", fill="y", padx=(0, 8))
-        self.mem_list = tk.Listbox(left, width=24, bg=PANEL, fg=FG, selectbackground=ACC, relief="flat",
-                                   exportselection=False, font=("Segoe UI", 10))
-        self.mem_list.pack(fill="y", expand=True)
-        self.mem_list.bind("<<ListboxSelect>>", self.mem_open)
-        ttk.Button(left, text="New file", command=self.mem_new).pack(fill="x", pady=2)
-        ttk.Button(left, text="Delete", command=self.mem_delete).pack(fill="x", pady=2)
-        ttk.Button(left, text="Open folder", command=lambda: os.startfile(MEM_DIR)
-                   if hasattr(os, "startfile") else None).pack(fill="x", pady=2)
-        right = ttk.Frame(f)
-        right.pack(side="left", fill="both", expand=True)
-        bar = ttk.Frame(right)
-        bar.pack(fill="x", pady=(0, 6))
-        ttk.Button(bar, text="Save file", command=self.mem_save).pack(side="left")
-        self.mem_lbl = tk.StringVar(value="select a file")
-        ttk.Label(bar, textvariable=self.mem_lbl).pack(side="left", padx=10)
-        self.mem_text = self.txt(right)
-        self.mem_text.frame.pack(fill="both", expand=True)
-        self.refresh_mem("core.md")
-
-    def refresh_mem(self, select=None):
-        files = sorted(f for f in os.listdir(MEM_DIR) if f.endswith(".md"))
-        self.mem_list.delete(0, "end")
-        for f in files:
-            self.mem_list.insert("end", f)
-        if select in files:
-            i = files.index(select)
-            self.mem_list.selection_set(i)
-            self.mem_open()
-
-    def mem_open(self, e=None):
-        sel = self.mem_list.curselection()
-        if not sel:
-            return
-        self.mem_cur = self.mem_list.get(sel[0])
-        self.mem_text.delete("1.0", "end")
-        self.mem_text.insert("1.0", read(os.path.join(MEM_DIR, self.mem_cur)))
-        self.mem_lbl.set(self.mem_cur)
-
-    def mem_save(self):
-        if self.mem_cur:
-            write(os.path.join(MEM_DIR, self.mem_cur), self.mem_text.get("1.0", "end-1c"))
-            self.mem_lbl.set(self.mem_cur + "  (saved)")
-
-    def mem_new(self):
-        n = simpledialog.askstring("New memory file", "Name (letters/numbers):", parent=self)
-        if n:
-            fn = clean_name(n) + ".md"
-            p = os.path.join(MEM_DIR, fn)
-            if not os.path.exists(p):
-                write(p, "")
-            self.refresh_mem(fn)
-
-    def mem_delete(self):
-        if self.mem_cur and messagebox.askyesno("Delete", f"Delete {self.mem_cur}?"):
-            os.remove(os.path.join(MEM_DIR, self.mem_cur))
-            self.mem_cur = None
-            self.mem_text.delete("1.0", "end")
-            self.refresh_mem()
-
-    # ---------- monitor ----------
-    def tab_mon(self, f):
-        self.mon = tk.Label(f, text="...", justify="left", anchor="nw", bg=BG, fg=FG, font=("Consolas", 11))
-        self.mon.pack(fill="both", expand=True, padx=8, pady=8)
-        self.vbar = ttk.Progressbar(f, maximum=100)
-        self.vbar.pack(fill="x", padx=8, pady=8)
-
-    def monitor_loop(self):
-        while True:
-            info = {"up": False, "ps": [], "gpu": gpu_stats()}
-            try:
-                info["ps"] = http_json(OLLAMA + "/api/ps", timeout=3).get("models", [])
-                info["up"] = True
-            except Exception:
-                pass
-            self.ui(lambda i=info: self.show_monitor(i))
-            time.sleep(2)
-
-    def show_monitor(self, i):
-        L = ["Ollama: " + ("online" if i["up"] else "OFFLINE")]
-        for m in i["ps"]:
-            L.append(f"Loaded: {m['name']}   VRAM {m.get('size_vram', 0) / 1e9:.1f} GB   "
-                     f"unloads at {m.get('expires_at', '?')[11:19]}")
-        if i["up"] and not i["ps"]:
-            L.append("Loaded: nothing (model asleep)")
-        g = i["gpu"]
-        if g:
-            L.append(f"GPU VRAM: {g['used'] / 1024:.1f} / {g['total'] / 1024:.1f} GB")
-            L.append(f"GPU load: {g['util']}%   Temp: {g['temp']} C   Power: {g['power']} W")
-            self.vbar["value"] = 100 * g["used"] / g["total"]
-        else:
-            L.append("GPU: nvidia-smi not found")
-        L.append("Last reply speed: " + (f"{self.tps:.1f} tokens/s" if self.tps else "-"))
-        idle = int(time.time() - self.last_act)
-        L.append(f"Idle: {idle // 60}m {idle % 60}s")
-        L.append(f"Data folder: {BASE}")
-        self.mon.config(text="\n\n".join(L))
-        if i["up"]:
-            self.status.set("Ollama online - " + (", ".join(m["name"] for m in i["ps"]) + " loaded"
-                                                  if i["ps"] else "model asleep"))
-        else:
-            self.status.set("Ollama offline")
-
-    # ---------- settings + updates ----------
-    def tab_set(self, f):
-        fields = [("Unload after idle (minutes, -1 = never)", "keep_alive_min"),
-                  ("Context length (num_ctx)", "num_ctx"), ("Temperature", "temperature"),
-                  ("Chat messages sent as history", "history_msgs"),
-                  ("GitHub repo for updates (owner/name)", "repo")]
-        self.setv = {}
-        for r, (lab, key) in enumerate(fields):
-            ttk.Label(f, text=lab).grid(row=r, column=0, sticky="w", pady=5, padx=6)
-            v = tk.StringVar(value=str(CFG[key]))
-            ttk.Entry(f, textvariable=v, width=34).grid(row=r, column=1, sticky="w")
-            self.setv[key] = v
-        ttk.Button(f, text="Save settings", command=self.save_settings).grid(row=len(fields), column=1,
-                                                                             sticky="w", pady=8)
-        ttk.Label(f, text=f"Version {APP_VERSION}  -  " +
-                  ("installed exe" if FROZEN else "running from source")).grid(
-            row=len(fields) + 1, column=0, columnspan=2, sticky="w", padx=6, pady=(14, 4))
-        self.dl_bar = ttk.Progressbar(f, maximum=100, length=320)
-        self.dl_bar.grid(row=len(fields) + 2, column=0, columnspan=2, sticky="w", padx=6)
-
-    def save_settings(self):
-        try:
-            v = self.setv
-            set_cfg(keep_alive_min=int(v["keep_alive_min"].get()), num_ctx=int(v["num_ctx"].get()),
-                    temperature=float(v["temperature"].get()), history_msgs=int(v["history_msgs"].get()),
-                    repo=v["repo"].get().strip())
-            self.status.set("Settings saved")
-        except ValueError:
-            messagebox.showerror("Settings", "Numbers only in the numeric fields.")
-
-    def check_update(self):
-        self.status.set("Checking GitHub...")
-        threading.Thread(target=self._check_update, daemon=True).start()
-
-    def _check_update(self):
-        repo = CFG["repo"].strip()
-        info = lambda m: self.ui(lambda: messagebox.showinfo("Update", m))
-        try:
-            rel = http_json(f"https://api.github.com/repos/{repo}/releases/latest", timeout=15)
-        except urllib.error.HTTPError as e:
-            info(f"No release found for {repo}." if e.code == 404 else f"GitHub error {e.code}")
-            return
-        except Exception as e:
-            info(f"Couldn't reach GitHub: {e}")
-            return
-        tag = rel.get("tag_name", "")
-        if vt(tag) <= vt(APP_VERSION):
-            info(f"You're up to date (v{APP_VERSION}).")
-            return
-        asset = next((a for a in rel.get("assets", []) if a["name"].lower() == ASSET_NAME.lower()), None)
-        if not asset:
-            info(f"{tag} exists but has no {ASSET_NAME} attached.")
-            return
-        self.ui(lambda: self.confirm_update(tag, rel, asset["browser_download_url"]))
-
-    def confirm_update(self, tag, rel, url):
-        notes = (rel.get("body") or "")[:400]
-        if not FROZEN:
-            if messagebox.askyesno("Update available", f"{tag} is out (you run from source).\n"
-                                   "Open the release page?"):
-                webbrowser.open(rel.get("html_url", ""))
-            return
-        if messagebox.askyesno("Update available", f"Update to {tag}?\n\n{notes}\n\nThe app will restart."):
-            threading.Thread(target=self._download, args=(url,), daemon=True).start()
-
-    def _download(self, url):
-        dest = os.path.join(BASE, "Companion_new.exe")
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "CompanionApp"}),
-                                        timeout=60) as r, open(dest, "wb") as f:
-                total, got = int(r.headers.get("Content-Length") or 0), 0
-                while True:
-                    chunk = r.read(1 << 16)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    got += len(chunk)
-                    if total:
-                        self.ui(lambda p=100 * got / total: self.dl_bar.configure(value=p))
-            if os.path.getsize(dest) < 1_000_000:
-                raise RuntimeError("downloaded file looks too small")
-        except Exception as e:
-            self.ui(lambda: messagebox.showerror("Update failed", str(e)))
-            return
-        self.ui(lambda: self.apply_update(dest))
-
-    def apply_update(self, dest):
-        cur, bat = sys.executable, os.path.join(BASE, "_update.bat")
-        write(bat, f'''@echo off
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if total:
+                    js("onProg(%d)" % (100 * got / total))
+        if os.path.getsize(dest) < 1_000_000:
+            raise RuntimeError("downloaded file looks too small")
+    except Exception as e:
+        js("onUpdErr(%s)" % json.dumps(str(e)))
+        return
+    cur, bat = sys.executable, os.path.join(BASE, "_update.bat")
+    write(bat, f'''@echo off
 set /a n=0
 :retry
 ping -n 2 127.0.0.1 >nul
@@ -565,11 +195,371 @@ exit
 start "" "{cur}"
 del "%~f0"
 ''')
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
-        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-        subprocess.Popen(["cmd", "/c", bat], creationflags=NOWIN | 0x200, close_fds=True, env=env)
-        self.destroy()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    subprocess.Popen(["cmd", "/c", bat], creationflags=NOWIN | 0x200, close_fds=True, env=env)
+    W.destroy()
+
+
+class Api:
+    def boot(self):
+        return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG}
+
+    def save_cfg(self, patch):
+        ui = patch.pop("ui", None)
+        CFG.update(patch)
+        if ui:
+            CFG["ui"].update(ui)
+        write(CFG_FILE, json.dumps(CFG, indent=2))
+        return True
+
+    def models(self):
+        try:
+            return [m["name"] for m in http_json(OLLAMA + "/api/tags", timeout=4).get("models", [])]
+        except Exception:
+            return []
+
+    def model_action(self, model, load):
+        try:
+            http_json(OLLAMA + "/api/generate", {"model": model, "keep_alive": keep_alive() if load else 0},
+                      timeout=300)
+            S["last"] = time.time()
+            return ""
+        except Exception as e:
+            return str(e)
+
+    def send(self, text, model):
+        if S["busy"]:
+            return False
+        S["busy"] = True
+        S["msgs"].append({"role": "user", "content": text})
+        threading.Thread(target=worker, args=(model, text), daemon=True).start()
+        return True
+
+    def clear(self):
+        S["msgs"] = []
+        return True
+
+    def pers_get(self):
+        v = sorted((f for f in os.listdir(HIST_DIR) if f.startswith("personality_")), reverse=True)
+        return {"text": read(PERS_FILE), "versions": v}
+
+    def pers_save(self, text):
+        old = read(PERS_FILE)
+        if old and old != text:
+            write(os.path.join(HIST_DIR, f"personality_{datetime.now():%Y%m%d_%H%M%S}.md"), old)
+        write(PERS_FILE, text)
+        return self.pers_get()
+
+    def pers_restore(self, name):
+        return self.pers_save(read(os.path.join(HIST_DIR, os.path.basename(name))))
+
+    def mem_list(self):
+        return sorted(f for f in os.listdir(MEM_DIR) if f.endswith(".md"))
+
+    def mem_read(self, n):
+        return read(os.path.join(MEM_DIR, os.path.basename(n)))
+
+    def mem_write(self, n, text):
+        write(os.path.join(MEM_DIR, os.path.basename(n)), text)
+        return True
+
+    def mem_new(self, n):
+        fn = clean_name(n) + ".md"
+        p = os.path.join(MEM_DIR, fn)
+        if not os.path.exists(p):
+            write(p, "")
+        return fn
+
+    def mem_del(self, n):
+        os.remove(os.path.join(MEM_DIR, os.path.basename(n)))
+        return True
+
+    def open_folder(self):
+        if hasattr(os, "startfile"):
+            os.startfile(BASE)
+
+    def monitor(self):
+        up, ps = False, []
+        try:
+            ps = http_json(OLLAMA + "/api/ps", timeout=3).get("models", [])
+            up = True
+        except Exception:
+            pass
+        return {"up": up, "gpu": gpu_stats(), "tps": S["tps"], "idle": int(time.time() - S["last"]),
+                "base": BASE, "ps": [{"name": m["name"], "vram": m.get("size_vram", 0) / 1e9,
+                                      "until": m.get("expires_at", "")[11:19]} for m in ps]}
+
+    def check_update(self):
+        repo = CFG["repo"].strip()
+        try:
+            rel = http_json(f"https://api.github.com/repos/{repo}/releases/latest", timeout=15)
+        except urllib.error.HTTPError as e:
+            return {"state": "error", "msg": f"No release found for {repo}" if e.code == 404
+                    else f"GitHub error {e.code}"}
+        except Exception as e:
+            return {"state": "error", "msg": f"Couldn't reach GitHub: {e}"}
+        tag = rel.get("tag_name", "")
+        if vt(tag) <= vt(APP_VERSION):
+            return {"state": "uptodate", "msg": f"You're up to date (v{APP_VERSION})"}
+        a = next((x for x in rel.get("assets", []) if x["name"].lower() == ASSET_NAME.lower()), None)
+        if not a:
+            return {"state": "error", "msg": f"{tag} has no {ASSET_NAME} attached"}
+        return {"state": "new", "tag": tag, "notes": (rel.get("body") or "")[:400], "frozen": FROZEN,
+                "url": a["browser_download_url"], "page": rel.get("html_url", "")}
+
+    def apply_update(self, url):
+        if url.startswith("https://github.com/"):
+            threading.Thread(target=download, args=(url,), daemon=True).start()
+        return True
+
+    def open_page(self, url):
+        webbrowser.open(url)
+
+
+HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
+:root{--a:#a78bfa;--a2:#f472b6;--blur:24px;--bg:#0b0b14;--text:#f4f3ff;--mute:rgba(244,243,255,.58);--glass:rgba(255,255,255,.06);--line:rgba(255,255,255,.10)}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden}
+body{background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI Variable","Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column}
+button,select,input,textarea{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer}
+.mute{color:var(--mute)}
+.bg{position:fixed;inset:0;z-index:0;overflow:hidden;background:radial-gradient(120% 90% at 20% 0%,#16122b,#0b0b14 60%)}
+.orb{position:absolute;border-radius:50%;filter:blur(90px);opacity:.45;animation:float 22s ease-in-out infinite}
+.o1{width:520px;height:520px;background:var(--a);left:-120px;top:-140px}
+.o2{width:460px;height:460px;background:var(--a2);right:-100px;top:30%;animation-delay:-7s}
+.o3{width:400px;height:400px;background:var(--a);left:35%;bottom:-200px;animation-delay:-13s;opacity:.3}
+body.noglow .orb{display:none}
+@keyframes float{0%,100%{transform:translate(0,0) scale(1)}33%{transform:translate(60px,40px) scale(1.12)}66%{transform:translate(-40px,70px) scale(.94)}}
+.top{position:relative;z-index:5;display:flex;align-items:center;gap:10px;padding:10px 16px;flex:none}
+.brand{display:flex;align-items:center;gap:8px;font-weight:600;letter-spacing:.3px;margin-right:10px}
+.brand small{color:var(--mute);font-weight:400}
+.logo{width:16px;height:16px;border-radius:50%;background:conic-gradient(var(--a),var(--a2),var(--a));box-shadow:0 0 14px var(--a)}
+.btn,.sel,.in{border:1px solid var(--line);background:var(--glass);backdrop-filter:blur(var(--blur));border-radius:999px;padding:6px 14px;transition:.2s;outline:none}
+.btn:hover,.sel:hover{border-color:var(--a);transform:translateY(-1px)}
+.btn.pri{background:linear-gradient(135deg,var(--a),var(--a2));border:0;color:#0b0b14;font-weight:600}
+.btn.chip{font-size:12.5px}
+.sel option{background:#14121f;color:#f4f3ff}
+.in{border-radius:12px;padding:7px 12px;user-select:text}
+.in:focus{border-color:var(--a);box-shadow:0 0 0 3px color-mix(in srgb,var(--a) 25%,transparent)}
+.app{position:relative;z-index:2;flex:1;display:flex;min-height:0}
+.side{width:84px;flex:none;display:flex;flex-direction:column;gap:6px;padding:6px 10px 12px}
+.nav{display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 4px;border-radius:14px;color:var(--mute);font-size:11px;transition:.2s}
+.nav svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.nav:hover{background:var(--glass);color:var(--text)}
+.nav.active{color:var(--text);background:linear-gradient(135deg,color-mix(in srgb,var(--a) 35%,transparent),color-mix(in srgb,var(--a2) 25%,transparent));box-shadow:inset 0 0 0 1px var(--line)}
+.views{position:relative;flex:1;min-width:0}
+.view{position:absolute;inset:0;overflow:auto;padding:4px 28px 20px 12px;opacity:0;pointer-events:none;transform:translateY(8px);transition:opacity .25s,transform .25s}
+.view.active{opacity:1;pointer-events:auto;transform:none}
+.view::-webkit-scrollbar,#log::-webkit-scrollbar{width:10px}
+.view::-webkit-scrollbar-thumb,#log::-webkit-scrollbar-thumb{background:var(--line);border-radius:6px;border:3px solid transparent;background-clip:padding-box}
+h2{font-size:22px;font-weight:600;margin:6px 0 14px}
+h3{font-size:13px;color:var(--mute);font-weight:600;margin-bottom:10px;text-transform:uppercase;letter-spacing:.8px}
+.panel{max-width:620px;margin-bottom:18px;padding:18px;border-radius:18px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(var(--blur))}
+.row{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:11px 0;border-top:1px solid var(--line)}
+h3+.row,.chips+.row{border-top:0}
+.chips+.row{margin-top:12px;border-top:1px solid var(--line)}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+#themes .chip{background:linear-gradient(135deg,var(--c1),var(--c2));border:0;color:#0b0b14;font-weight:600;text-transform:capitalize}
+input[type=color]{width:46px;height:24px;border:1px solid var(--line);border-radius:6px;background:none;padding:0;cursor:pointer}
+input[type=range]{accent-color:var(--a);width:180px}
+.sw{position:relative;width:44px;height:26px;flex:none}
+.sw input{display:none}
+.sw i{position:absolute;inset:0;border-radius:99px;background:rgba(255,255,255,.14);transition:.2s;cursor:pointer}
+.sw i::after{content:"";position:absolute;left:3px;top:3px;width:20px;height:20px;border-radius:50%;background:#fff;transition:.2s}
+.sw input:checked+i{background:linear-gradient(135deg,var(--a),var(--a2))}
+.sw input:checked+i::after{transform:translateX(18px)}
+#v-chat,#v-pers,#v-mem{display:flex;flex-direction:column;overflow:hidden}
+#log{flex:1;overflow:auto;padding-right:6px;user-select:text}
+.msg{max-width:78%;width:fit-content;padding:10px 14px;border-radius:18px;margin:8px 0;white-space:pre-wrap;user-select:text;animation:in .25s;word-break:break-word}
+@keyframes in{from{opacity:0;transform:translateY(6px)}}
+.msg.user{margin-left:auto;background:linear-gradient(135deg,color-mix(in srgb,var(--a) 45%,transparent),color-mix(in srgb,var(--a2) 35%,transparent));border:1px solid var(--line)}
+.msg.bot{background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(var(--blur))}
+.msg.sys{font-size:12px;color:var(--mute);padding:0 6px;margin:2px 0;border-radius:0}
+body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
+.typing:empty::after{content:"\25CF\25CF\25CF";letter-spacing:3px;color:var(--mute);animation:blink 1.2s infinite}
+@keyframes blink{50%{opacity:.25}}
+.bar{display:flex;gap:10px;align-items:flex-end;padding:8px 8px 8px 16px;margin-top:10px;border-radius:24px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(var(--blur))}
+#in{flex:1;background:none;border:0;outline:none;resize:none;max-height:140px;padding:6px 0;user-select:text}
+.tools{display:flex;gap:10px;align-items:center;margin-bottom:12px}
+.ed{flex:1;width:100%;resize:none;border-radius:18px;border:1px solid var(--line);background:var(--glass);backdrop-filter:blur(var(--blur));padding:14px;outline:none;user-select:text;font:13px/1.5 Consolas,monospace}
+.ed:focus{border-color:var(--a)}
+.split{flex:1;display:flex;gap:16px;min-height:0}
+.memside{width:200px;flex:none;display:flex;flex-direction:column;gap:8px}
+#memlist{flex:1;overflow:auto;display:flex;flex-direction:column;gap:4px}
+.item{text-align:left;padding:8px 12px;border-radius:12px;color:var(--mute);transition:.2s;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item:hover{background:var(--glass);color:var(--text)}
+.item.on{color:var(--text);background:linear-gradient(135deg,color-mix(in srgb,var(--a) 30%,transparent),color-mix(in srgb,var(--a2) 20%,transparent))}
+.memmain{flex:1;display:flex;flex-direction:column;min-width:0}
+.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
+.stat{padding:16px;border-radius:18px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(var(--blur));display:flex;flex-direction:column;gap:6px}
+.stat b{font-size:22px;font-weight:600;word-break:break-all}
+.meter{height:8px;border-radius:9px;background:rgba(255,255,255,.1);overflow:hidden}
+.meter i{display:block;height:100%;background:linear-gradient(90deg,var(--a),var(--a2));transition:width .6s}
+.modal{position:fixed;inset:0;z-index:50;display:none;align-items:center;justify-content:center;background:rgba(5,5,12,.6);backdrop-filter:blur(6px)}
+.modal.on{display:flex}
+.modal-card{width:min(420px,90vw);padding:24px;border-radius:20px;border:1px solid var(--line);background:rgba(24,22,38,.92);text-align:center}
+.modal-card p{margin:8px 0 14px}
+.mrow{display:flex;gap:10px;justify-content:center}
+#toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);z-index:60;padding:10px 18px;border-radius:999px;background:rgba(24,22,38,.95);border:1px solid var(--line);opacity:0;pointer-events:none;transition:.25s}
+#toast.on{opacity:1;transform:translate(-50%,0)}
+</style></head><body>
+<div class="bg"><div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div></div>
+<header class="top">
+ <div class="brand"><span class="logo"></span>Companion <small id="ver"></small></div>
+ <select id="model" class="sel"></select>
+ <button class="btn" id="bref" title="Refresh models">&#10227;</button>
+ <button class="btn" id="bload">Load</button><button class="btn" id="bunl">Unload</button>
+ <span id="status" class="mute">connecting...</span>
+ <button class="btn pri" id="bupd" style="margin-left:auto">Check for updates</button>
+</header>
+<div class="app"><nav class="side" id="nav"></nav><main class="views">
+ <section class="view" id="v-chat"><div id="log"></div>
+  <div class="bar"><textarea id="in" rows="1" placeholder="Message..."></textarea>
+  <button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
+ <section class="view" id="v-pers"><h2>Personality</h2>
+  <div class="tools"><button class="btn pri" id="psave">Save</button><select id="vers" class="sel"></select>
+  <button class="btn" id="prest">Restore</button></div><textarea id="pers" class="ed"></textarea></section>
+ <section class="view" id="v-mem"><h2>Memory</h2><div class="split">
+  <div class="memside"><div id="memlist"></div><button class="btn" id="mnew">New file</button>
+  <button class="btn" id="mopen">Open folder</button></div>
+  <div class="memmain"><div class="tools"><button class="btn pri" id="msave">Save file</button>
+  <button class="btn" id="mdel">Delete</button><span id="memname" class="mute"></span></div>
+  <textarea id="memtxt" class="ed"></textarea></div></div></section>
+ <section class="view" id="v-mon"><h2>Monitor</h2><div class="stats" id="stats"></div></section>
+ <section class="view" id="v-cus"><h2>Customize</h2>
+  <div class="panel"><h3>Theme</h3><div class="chips" id="themes"></div>
+   <div class="row"><span>Accent</span><input type="color" id="ca"></div>
+   <div class="row"><span>Accent 2</span><input type="color" id="cb"></div>
+   <div class="row"><span>Glass blur</span><input type="range" id="blur" min="0" max="40"></div></div>
+  <div class="panel"><h3>Chat</h3>
+   <div class="row"><span>Animated background glow</span><label class="sw"><input type="checkbox" id="t_glow"><i></i></label></div>
+   <div class="row"><span>Compact messages</span><label class="sw"><input type="checkbox" id="t_compact"><i></i></label></div>
+   <div class="row"><span>Show reply speed after each message</span><label class="sw"><input type="checkbox" id="t_stats"><i></i></label></div></div></section>
+ <section class="view" id="v-set"><h2>Settings</h2>
+  <div class="panel"><h3>Model</h3><div id="fields"></div>
+   <div class="row"><span></span><button class="btn pri" id="ssave">Save settings</button></div></div>
+  <div class="panel"><h3>About</h3><div class="row"><span id="aboutv"></span>
+   <button class="btn" id="bupd2">Check for updates</button></div></div></section>
+</main></div>
+<div class="modal" id="modal"><div class="modal-card"></div></div><div id="toast"></div>
+<script>
+const $=s=>document.querySelector(s),A=()=>window.pywebview.api;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const THEMES={silk:['#a78bfa','#f472b6'],ocean:['#38bdf8','#818cf8'],rose:['#fb7185','#f59e0b'],mint:['#34d399','#22d3ee'],mono:['#e5e7eb','#94a3b8']};
+const NAV=[['chat','Chat','<path d="M21 12a8 8 0 0 1-11.6 7.1L3 21l1.9-6.2A8 8 0 1 1 21 12z"/>'],
+['pers','Persona','<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8"/>'],
+['mem','Memory','<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'],
+['mon','Monitor','<path d="M3 12h4l3-8 4 16 3-8h4"/>'],
+['cus','Customize','<path d="M4 6h8M18 6h2M4 12h2M12 12h8M4 18h10M20 18h0"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'],
+['set','Settings','<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>']];
+const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['repo','GitHub repo for updates']];
+let CFG={},raw='',botEl=null,busy=false,memCur=null;
+
+function applyUI(){const u=CFG.ui,r=document.documentElement.style;r.setProperty('--a',u.a);r.setProperty('--a2',u.a2);r.setProperty('--blur',u.blur+'px');
+ document.body.classList.toggle('noglow',!u.glow);document.body.classList.toggle('compact',u.compact)}
+function saveUI(){applyUI();clearTimeout(saveUI.t);saveUI.t=setTimeout(()=>A().save_cfg({ui:CFG.ui}),300)}
+function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove('on'),3200)}
+function modal(h){const m=$('#modal');m.querySelector('.modal-card').innerHTML=h;m.classList.add('on');return m}
+function ask(title,body,o={}){return new Promise(res=>{const m=modal(`<h3>${title}</h3><p>${body}</p>${o.input?'<input class="in" id="mi" style="width:100%;margin-bottom:14px">':''}<div class="mrow"><button class="btn" id="mc">Cancel</button><button class="btn pri" id="mo">${o.ok||'OK'}</button></div>`);
+ const done=v=>{m.classList.remove('on');res(v)};$('#mo').onclick=()=>done(o.input?$('#mi').value:true);$('#mc').onclick=()=>done(o.input?null:false);if(o.input)$('#mi').focus()})}
+
+function show(v){document.querySelectorAll('.view').forEach(e=>e.classList.toggle('active',e.id==='v-'+v));
+ document.querySelectorAll('.nav').forEach(e=>e.classList.toggle('active',e.dataset.v===v));
+ if(v==='pers')loadPers();if(v==='mem')refreshMem();if(v==='mon')poll()}
+
+/* chat */
+const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
+function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
+const clean=s=>s.replace(/\[\[\s*SAVE[\s\S]*?\]\]/gi,'').replace(/\[\[\s*SAVE[\s\S]*$/i,'').trim();
+function send(){const t=$('#in').value.trim(),m=$('#model').value;if(!t||busy)return;
+ if(!m){toast('Pick a model first (is Ollama running?)');return}
+ $('#in').value='';$('#in').style.height='auto';add('user',t);botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;A().send(t,m)}
+window.onTok=t=>{raw+=t;botEl.textContent=clean(raw);scroll()};
+window.onDone=p=>{botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved \u2192 '+f));
+ if(CFG.ui.stats&&p.tps)add('sys',p.tps.toFixed(1)+' tokens/s');busy=false};
+window.onErr=e=>{botEl.classList.remove('typing');botEl.textContent='\u26A0 '+e;busy=false};
+
+/* models */
+async function refreshModels(){const n=await A().models(),s=$('#model');s.innerHTML='';
+ n.forEach(x=>{const o=document.createElement('option');o.textContent=x;s.appendChild(o)});
+ if(n.includes(CFG.model))s.value=CFG.model;else if(n.length){s.value=n[0];A().save_cfg({model:n[0]})}}
+async function act(load){const m=$('#model').value;if(!m)return;toast((load?'Loading ':'Unloading ')+m+'...');
+ const e=await A().model_action(m,load);toast(e?'Ollama: '+e:(load?'Loaded ':'Unloaded ')+m)}
+
+/* personality */
+function fillPers(p){$('#pers').value=p.text;const v=$('#vers');v.innerHTML='';p.versions.forEach(x=>{const o=document.createElement('option');o.textContent=x;v.appendChild(o)})}
+async function loadPers(){fillPers(await A().pers_get())}
+
+/* memory */
+async function refreshMem(sel){const l=await A().mem_list(),b=$('#memlist');b.innerHTML='';
+ l.forEach(n=>{const e=document.createElement('button');e.className='item'+(n===memCur?' on':'');e.textContent=n;e.onclick=()=>openMem(n);b.appendChild(e)});
+ if(sel)openMem(sel);else if(!memCur&&l.length)openMem(l[0])}
+async function openMem(n){memCur=n;$('#memtxt').value=await A().mem_read(n);$('#memname').textContent=n;
+ document.querySelectorAll('.item').forEach(e=>e.classList.toggle('on',e.textContent===n))}
+
+/* monitor */
+async function poll(){const m=await A().monitor();
+ $('#status').textContent=!m.up?'Ollama offline':m.ps.length?m.ps.map(x=>x.name).join(', ')+' loaded':'model asleep';
+ if(!$('#v-mon').classList.contains('active'))return;
+ const g=m.gpu,c=(l,v,x='')=>`<div class="stat"><span class="mute">${l}</span><b>${v}</b>${x}</div>`,p=m.ps[0];
+ $('#stats').innerHTML=c('Ollama',m.up?'Online':'Offline')
+ +c('Loaded model',p?esc(p.name):'Asleep',p?`<small class="mute">${p.vram.toFixed(1)} GB VRAM \u00B7 unloads ${p.until}</small>`:'')
+ +(g?c('GPU memory',`${(g.used/1024).toFixed(1)} / ${(g.total/1024).toFixed(1)} GB`,`<div class="meter"><i style="width:${100*g.used/g.total}%"></i></div>`)
+ +c('GPU load',g.util+'%',`<small class="mute">${g.temp} \u00B0C \u00B7 ${g.power} W</small>`):c('GPU','nvidia-smi not found'))
+ +c('Last reply speed',m.tps?m.tps.toFixed(1)+' tok/s':'-')
+ +c('Idle',Math.floor(m.idle/60)+'m '+(m.idle%60)+'s','<small class="mute">'+esc(m.base)+'</small>')}
+
+/* updates */
+async function doUpdate(){toast('Checking GitHub...');const r=await A().check_update();if(r.state!=='new'){toast(r.msg);return}
+ if(!r.frozen){if(await ask('Update available',esc(r.tag)+' is out. You are running from source - open the release page?',{ok:'Open'}))A().open_page(r.page);return}
+ if(await ask('Update available','Update to '+esc(r.tag)+'?<br><small class="mute">'+esc(r.notes)+'</small><br>The app will restart.',{ok:'Update'})){
+  modal('<h3>Updating</h3><p>Downloading, then restarting...</p><div class="meter"><i id="prog" style="width:0"></i></div>');A().apply_update(r.url)}}
+window.onProg=p=>{const e=$('#prog');if(e)e.style.width=p+'%'};
+window.onUpdErr=m=>{$('#modal').classList.remove('on');toast('Update failed: '+m)};
+
+async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='v'+b.version;
+ $('#aboutv').textContent='Version '+b.version+' - '+(b.frozen?'installed exe':'running from source');
+ NAV.forEach(([k,l,svg])=>{const e=document.createElement('button');e.className='nav';e.dataset.v=k;e.innerHTML=`<svg viewBox="0 0 24 24">${svg}</svg>${l}`;e.onclick=()=>show(k);$('#nav').appendChild(e)});
+ Object.entries(THEMES).forEach(([k,[c1,c2]])=>{const e=document.createElement('button');e.className='btn chip';e.textContent=k;e.style.setProperty('--c1',c1);e.style.setProperty('--c2',c2);
+  e.onclick=()=>{Object.assign(CFG.ui,{theme:k,a:c1,a2:c2});$('#ca').value=c1;$('#cb').value=c2;saveUI()};$('#themes').appendChild(e)});
+ $('#ca').value=CFG.ui.a;$('#cb').value=CFG.ui.a2;$('#blur').value=CFG.ui.blur;
+ $('#ca').oninput=e=>{CFG.ui.a=e.target.value;saveUI()};$('#cb').oninput=e=>{CFG.ui.a2=e.target.value;saveUI()};
+ $('#blur').oninput=e=>{CFG.ui.blur=+e.target.value;saveUI()};
+ ['glow','compact','stats'].forEach(k=>{const e=$('#t_'+k);e.checked=CFG.ui[k];e.onchange=()=>{CFG.ui[k]=e.checked;saveUI()}});
+ FIELDS.forEach(([k,l])=>{const r=document.createElement('div');r.className='row';r.innerHTML=`<span>${l}</span><input class="in" id="s_${k}" style="width:${k==='repo'?240:110}px">`;$('#fields').appendChild(r);$('#s_'+k).value=CFG[k]});
+ $('#ssave').onclick=()=>{const p={};FIELDS.forEach(([k])=>{const v=$('#s_'+k).value.trim();p[k]=k==='repo'?v:Number(v)});
+  if(FIELDS.some(([k])=>k!=='repo'&&isNaN(p[k]))){toast('Numbers only in the numeric fields');return}Object.assign(CFG,p);A().save_cfg(p);toast('Settings saved')};
+ $('#bsend').onclick=send;$('#bclr').onclick=()=>{A().clear();$('#log').innerHTML=''};
+ $('#in').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
+ $('#in').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,140)+'px'};
+ $('#bref').onclick=refreshModels;$('#bload').onclick=()=>act(true);$('#bunl').onclick=()=>act(false);
+ $('#model').onchange=e=>A().save_cfg({model:e.target.value});
+ $('#bupd').onclick=$('#bupd2').onclick=doUpdate;
+ $('#psave').onclick=async()=>{fillPers(await A().pers_save($('#pers').value));toast('Personality saved')};
+ $('#prest').onclick=async()=>{const v=$('#vers').value;if(v){fillPers(await A().pers_restore(v));toast('Restored '+v)}};
+ $('#msave').onclick=async()=>{if(memCur){await A().mem_write(memCur,$('#memtxt').value);toast('Saved '+memCur)}};
+ $('#mnew').onclick=async()=>{const n=await ask('New memory file','Name (letters and numbers):',{input:true,ok:'Create'});if(n)refreshMem(await A().mem_new(n))};
+ $('#mdel').onclick=async()=>{if(memCur&&await ask('Delete',esc(memCur)+'?',{ok:'Delete'})){await A().mem_del(memCur);memCur=null;$('#memtxt').value='';$('#memname').textContent='';refreshMem()}};
+ $('#mopen').onclick=()=>A().open_folder();
+ applyUI();show('chat');refreshModels();poll();setInterval(poll,2500)}
+window.addEventListener('pywebviewready',init);
+</script></body></html>"""
+
+
+def style_titlebar():
+    time.sleep(1.0)
+    try:
+        hwnd = ctypes.windll.user32.FindWindowW(None, "Companion")
+        dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        dwm(hwnd, 20, ctypes.byref(ctypes.c_int(1)), 4)         # dark title bar
+        dwm(hwnd, 35, ctypes.byref(ctypes.c_int(0x140B0B)), 4)  # caption color (BGR of #0b0b14)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
-    App().mainloop()
+    W = webview.create_window("Companion", html=HTML, js_api=Api(), width=1120, height=740,
+                              min_size=(860, 560), background_color="#0b0b14")
+    webview.start(style_titlebar)
