@@ -1,9 +1,11 @@
 """Companion - local Ollama control panel (pywebview UI, Marshall Music style)."""
 import ctypes, json, os, re, subprocess, sys, threading, time
 import urllib.error, urllib.request, webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta
 import base64, io, shutil, atexit, difflib
 import random
+import socket, urllib.parse
+import html as _html
 os.environ["WEBVIEW2_DEFAULT_BACKGROUND_COLOR"] = "00000000"  # transparent webview (mini window)
 import psutil
 import webview
@@ -71,6 +73,7 @@ Rules: (anything you must always / never do)"""
 DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
             "quiet": False, "talk_every_min": 8, "screen_every_s": 60,
             "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
+            "approve_input": 1, "approve_close": 1, "approve_python": 1, "play_max_steps": 60, "discord_token": "",
             "repo": DEFAULT_REPO,
             "ui": {"theme": "silk", "a": "#a78bfa", "a2": "#f472b6", "blur": 24,
                    "glow": True, "compact": False, "stats": True}}
@@ -502,7 +505,7 @@ def build_system(user_text):
             "(it replaces the current one, so include everything you want to keep; he can undo it). Only do this when he asks or you really need to.\n"
             + ("\n# Screen\nScreen sharing is ON: a screenshot of his screen is attached to his messages, and you glance at it on your own now and then. "
                "So yes, you can see his screen. Describe what you actually see in it.\n" if S.get("screen") else "")
-            + f"Existing memory files: {', '.join(files)}\n\n## core\n"
+            + tools_doc() + f"Existing memory files: {', '.join(files)}\n\n## core\n"
             + read(os.path.join(MEM_DIR, "core.md"))[-3000:]
             + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else "")
             + ("\n\n# Past sessions (your own summaries of earlier chats, oldest first)\n" + session_notes() if session_notes() else ""))
@@ -689,6 +692,618 @@ def file_tool(kind, path):
         return "error: %s" % e
 
 
+# ---------------------------------------------------------------- tools (search, reminders, PC control, scripts, chats)
+TOOL_NAMES = ("SEARCH|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
+              "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD")
+TOOL_RE = re.compile(r"\[\[\s*(" + TOOL_NAMES + r")\s*(?::\s*(.*?))?\s*\]\]", re.I | re.S)
+PY_RE = re.compile(r"\[\[\s*PY\s*\]\]\n?(.*?)\[\[\s*/\s*PY\s*\]\]", re.S | re.I)
+CONTROL = {"CLICK", "DCLICK", "RCLICK", "MOVE", "DRAG", "SCROLL", "TYPE", "KEY", "HOLD"}
+NO_RUN_EXT = (".bat", ".cmd", ".ps1", ".vbs", ".msi", ".scr", ".reg", ".js", ".jse", ".wsf", ".hta", ".com")
+NO_OPEN_NAMES = {"cmd", "powershell", "pwsh", "wscript", "cscript", "regedit", "mshta", "wsl", "bash"}
+NO_CLOSE_NAMES = {"explorer", "system", "svchost", "csrss", "winlogon", "wininit", "services", "lsass", "dwm", "ollama",
+                  "ollama app", "ollama_llama_server", "taskmgr"}
+ASK, TRUST, TOOL_IMGS, SHOT = {}, [0.0], [], {}
+REM_FILE = os.path.join(DATA, "reminders.json")
+REM_LOCK = threading.Lock()
+NUDGE_REMIND = ("[Automatic note, not from him: a reminder you set is due now: %s. Tell him in your usual voice, short. "
+                "Do not reply with [[quiet]].]")
+NUDGE_PLAYEND = ("[Automatic note, not from him: you just finished controlling his PC. Goal: %s. Outcome: %s. Tell him briefly "
+                 "in your usual voice. Use no tags. Do not reply with [[quiet]].]")
+PLAY_SYS = ("\n\n# You are controlling his PC right now\nGoal: %s\nEach turn you get a screenshot (%dx%d pixels; give coordinates in "
+            "that space). Write ONE short sentence about what you see and do, then up to 4 action tags, in order: [[CLICK: x,y]] "
+            "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: name]] "
+            "[[HOLD: key, seconds]] [[WAIT: seconds]]. When the goal is done, or you are stuck, or something looks unsafe, end "
+            "with [[DONE: one line for him]]. Never use any other tags.")
+TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs it and gives you the result so you can answer. "
+             "Never mention the tags. [[SEARCH: query]] web search. [[WEB: url]] read a web page. [[REMIND: 10 | text]] reminder "
+             "(minutes, or 30s, 2h, or a clock time like 17:30; [[REMIND: list]] lists them). [[CLIPGET]] / [[CLIPSET: text]] "
+             "clipboard. [[OPEN: app, folder or url]]. [[CLOSE: app]] (he approves). [[MEDIA: playpause|next|prev|volup|voldown|mute]]. "
+             "[[TIME]] [[SYSINFO]] (time, CPU, RAM, GPU, the window he is in). [[TWITCH: channel]] reads live chat for 8 s. "
+             "[[DISCORD: channel id]] last messages. [[PY]]\ncode\n[[/PY]] runs a Python script (he approves it; never write "
+             "malware or hacking tools). PC control, each action needs his approval: [[SCREEN]] look at the screen, [[CLICK: x,y]] "
+             "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: ctrl+c]] "
+             "[[HOLD: w, 2]] (key down for seconds), and [[PLAY: goal]] to take over for a few minutes and play a game or do a "
+             "task by watching the screen. Only use tools when they help or he asks.\n")
+
+
+def tools_doc():
+    return TOOLS_DOC + "Now: " + datetime.now().strftime("%A %d %B %Y, %H:%M") + " (his local time).\n\n"
+
+
+def _f12():
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x7B) & 0x8000)
+    except Exception:
+        return False
+
+
+def ask_action(title, detail, trust=False):
+    """Approval bubble in the chat (works from the face window too). Returns True if he allowed it."""
+    if _f12() or S.get("stop"):
+        TRUST[0] = 0
+        return False
+    if trust and time.time() < TRUST[0]:
+        return True
+    eid = "a%d" % int(time.time() * 1000)
+    ev = threading.Event()
+    ASK[eid] = [ev, ""]
+    js("onAsk(%s,%s,%s,%s)" % (json.dumps(eid), json.dumps(title), json.dumps(detail[:1500]), "true" if trust else "false"))
+    ev.wait(180)
+    m = ASK.pop(eid, [None, ""])[1] or "deny"
+    js("onAskDone(%s,%s)" % (json.dumps(eid), json.dumps(m)))
+    if m == "trust":
+        TRUST[0] = time.time() + 300
+        notice("Control allowed for 5 minutes. Type /stop or hold F12 to take it back.")
+    return m in ("once", "trust")
+
+
+def ctl_ok(desc):
+    if _f12() or S.get("stop"):
+        TRUST[0] = 0
+        return False
+    if not int(CFG.get("approve_input", 1)):
+        return True
+    return ask_action("She wants to control your PC", desc, trust=True)
+
+
+# --- web
+def _http_text(url, data=None, timeout=15, limit=400000):
+    req = urllib.request.Request(url, data, {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Marceline",
+                                             "Accept-Language": "en"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(limit).decode(r.headers.get_content_charset() or "utf-8", "replace")
+
+
+def _strip_html(h):
+    h = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", h)
+    h = re.sub(r"(?s)<[^>]+>", " ", h)
+    return re.sub(r"\s+", " ", _html.unescape(h)).strip()
+
+
+def tool_search(q):
+    h = _http_text("https://html.duckduckgo.com/html/", urllib.parse.urlencode({"q": q}).encode())
+    out = []
+    for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>(.*?)(?=class="result__a"|$)', h, re.S):
+        url, title, rest = m.groups()
+        u = re.search(r"uddg=([^&]+)", url)
+        url = urllib.parse.unquote(u.group(1)) if u else url
+        sn = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', rest, re.S)
+        out.append("%d. %s\n   %s\n   %s" % (len(out) + 1, _strip_html(title), url, _strip_html(sn.group(1))[:240] if sn else ""))
+        if len(out) >= 5:
+            break
+    return "\n".join(out) or "No results (the search site may have blocked the request)."
+
+
+def tool_web(url):
+    if not re.match(r"https?://", url, re.I):
+        return "Only http/https links."
+    return _strip_html(_http_text(url))[:3500] or "(empty page)"
+
+
+# --- reminders
+def _parse_when(w):
+    w = w.strip().lower()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)?", w)
+    if m:
+        return time.time() + float(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[(m.group(2) or "m")[0]]
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", w)
+    if m:
+        t = datetime.now().replace(hour=int(m.group(1)) % 24, minute=int(m.group(2)), second=0, microsecond=0)
+        if t.timestamp() <= time.time():
+            t += timedelta(days=1)
+        return t.timestamp()
+    return None
+
+
+def tool_remind(arg):
+    with REM_LOCK:
+        items = _jload(REM_FILE, [])
+        if arg.strip().lower() == "list":
+            return "\n".join("%s  %s" % (datetime.fromtimestamp(i["due"]).strftime("%a %H:%M"), i["text"]) for i in items) \
+                or "No reminders set."
+        when, _, text = arg.partition("|")
+        due = _parse_when(when)
+        if due is None or not text.strip():
+            return "Use [[REMIND: 10 | text]] (minutes, 30s, 2h or a time like 17:30)."
+        items.append({"due": due, "text": text.strip()[:300]})
+        write(REM_FILE, json.dumps(items, ensure_ascii=False))
+    return "Reminder set for " + datetime.fromtimestamp(due).strftime("%a %H:%M") + "."
+
+
+def reminder_loop():
+    while not QUIT[0]:
+        time.sleep(5)
+        try:
+            if not S.get("ready") or S["busy"] or S.get("playing"):
+                continue
+            with REM_LOCK:
+                items = _jload(REM_FILE, [])
+                due = [i for i in items if i["due"] <= time.time()]
+                if not due:
+                    continue
+                write(REM_FILE, json.dumps([i for i in items if i not in due], ensure_ascii=False))
+            m = _ollama_model()
+            S["busy"] = True
+            worker(m, NUDGE_REMIND % "; ".join(i["text"] for i in due), None, True)
+        except Exception:
+            S["busy"] = False
+
+
+# --- clipboard / apps / media / info
+def clip_get():
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    u.GetClipboardData.restype = ctypes.c_void_p
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = [ctypes.c_void_p]
+    k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    if not u.OpenClipboard(None):
+        return ""
+    try:
+        h = u.GetClipboardData(13)
+        if not h:
+            return ""
+        p = k.GlobalLock(h)
+        try:
+            return ctypes.wstring_at(p)
+        finally:
+            k.GlobalUnlock(h)
+    finally:
+        u.CloseClipboard()
+
+
+def clip_set(text):
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    k.GlobalAlloc.restype = ctypes.c_void_p
+    k.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = [ctypes.c_void_p]
+    k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    u.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    data = (text + "\0").encode("utf-16-le")
+    h = k.GlobalAlloc(0x2, len(data))
+    p = k.GlobalLock(h)
+    ctypes.memmove(p, data, len(data))
+    k.GlobalUnlock(h)
+    if not u.OpenClipboard(None):
+        return False
+    try:
+        u.EmptyClipboard()
+        u.SetClipboardData(13, h)
+    finally:
+        u.CloseClipboard()
+    return True
+
+
+def tool_open(t):
+    t = t.strip().strip('"')
+    if re.match(r"https?://", t, re.I):
+        webbrowser.open(t)
+        return "Opened " + t
+    p = os.path.expandvars(os.path.expanduser(t))
+    if os.path.exists(p):
+        if p.lower().endswith(NO_RUN_EXT):
+            return "Blocked: scripts can't be launched."
+        os.startfile(p)
+        return "Opened " + p
+    if not re.fullmatch(r"[\w .\-+()]{1,60}", t) or _pname(t) in NO_OPEN_NAMES:
+        return "Can't open that."
+    subprocess.Popen(["cmd", "/c", "start", "", t], creationflags=NOWIN)
+    return "Tried to open %s (nothing happens if it isn't installed under that name)." % t
+
+
+def tool_close(name):
+    n = _pname(name)
+    if not n or n in NO_CLOSE_NAMES or n == _pname(os.path.basename(sys.executable)):
+        return "Can't close that."
+    if n not in _running_names():
+        return "%s isn't running." % name
+    if int(CFG.get("approve_close", 1)) and not ask_action("She wants to close " + name, "Unsaved work in it can be lost."):
+        return "He said no."
+    subprocess.run(["taskkill", "/im", n + ".exe"], capture_output=True, creationflags=NOWIN)
+    return "Asked %s to close." % name
+
+
+MEDIA_KEYS = {"playpause": 0xB3, "play": 0xB3, "pause": 0xB3, "next": 0xB0, "prev": 0xB1, "previous": 0xB1,
+              "volup": 0xAF, "voldown": 0xAE, "mute": 0xAD}
+
+
+def tool_media(a):
+    key = re.sub(r"[\s_-]", "", a.lower())
+    vk = MEDIA_KEYS.get(key)
+    if not vk:
+        return "Use playpause, next, prev, volup, voldown or mute."
+    u = ctypes.windll.user32
+    for _ in range(5 if key.startswith("vol") else 1):
+        u.keybd_event(vk, 0, 1, 0)
+        u.keybd_event(vk, 0, 3, 0)
+    return "Sent " + key + "."
+
+
+def _fg_window():
+    try:
+        u = ctypes.windll.user32
+        hw = u.GetForegroundWindow()
+        buf = ctypes.create_unicode_buffer(200)
+        u.GetWindowTextW(hw, buf, 200)
+        pid = ctypes.c_ulong()
+        u.GetWindowThreadProcessId(hw, ctypes.byref(pid))
+        return "%s (%s)" % (buf.value or "?", psutil.Process(pid.value).name())
+    except Exception:
+        return "?"
+
+
+def tool_sysinfo():
+    vm = psutil.virtual_memory()
+    out = ["Time: " + datetime.now().strftime("%A %d %B %Y, %H:%M"), "CPU: %d%%" % psutil.cpu_percent(interval=0.3),
+           "RAM: %.1f of %.1f GB used" % ((vm.total - vm.available) / GB, vm.total / GB), "Window he is in: " + _fg_window()]
+    g = gpu_stats()
+    if g:
+        out.append("GPU: %d of %d MB, %s%% busy, %s C" % (g["used"], g["total"], g["util"], g["temp"]))
+    try:
+        b = psutil.sensors_battery()
+        if b:
+            out.append("Battery: %d%%%s" % (b.percent, " (charging)" if b.power_plugged else ""))
+    except Exception:
+        pass
+    use = {}
+    for p in psutil.process_iter(["name", "memory_info"]):
+        try:
+            use[_pname(p.info["name"])] = use.get(_pname(p.info["name"]), 0) + p.info["memory_info"].rss
+        except Exception:
+            pass
+    out.append("Biggest programs: " + ", ".join("%s %.1f GB" % (n, v / GB) for n, v in sorted(use.items(), key=lambda x: -x[1])[:5]))
+    return "\n".join(out)
+
+
+# --- screen + mouse + keyboard
+def shot_b64():
+    from PIL import ImageGrab
+    im = ImageGrab.grab().convert("RGB")
+    u = ctypes.windll.user32
+    im.thumbnail((1280, 1280), Image.LANCZOS)
+    SHOT.update(iw=im.width, ih=im.height, mw=u.GetSystemMetrics(0), mh=u.GetSystemMetrics(1))
+    return _b64jpeg(im, 75)
+
+
+def _pt(arg, n=2):
+    v = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", arg)][:n]
+    if len(v) < n:
+        raise ValueError("need %d numbers" % n)
+    if not SHOT.get("iw"):
+        shot_b64()
+    out = []
+    for i, x in enumerate(v):
+        out.append(int(x * (SHOT["mw"] / SHOT["iw"] if i % 2 == 0 else SHOT["mh"] / SHOT["ih"])))
+    return out
+
+
+def _click(x, y, btn="left", n=1):
+    u = ctypes.windll.user32
+    u.SetCursorPos(x, y)
+    time.sleep(0.05)
+    d, up = (2, 4) if btn == "left" else (8, 0x10)
+    for _ in range(n):
+        u.mouse_event(d, 0, 0, 0, 0)
+        time.sleep(0.04)
+        u.mouse_event(up, 0, 0, 0, 0)
+        time.sleep(0.08)
+
+
+def _drag(x1, y1, x2, y2):
+    u = ctypes.windll.user32
+    u.SetCursorPos(x1, y1)
+    time.sleep(0.08)
+    u.mouse_event(2, 0, 0, 0, 0)
+    for i in range(1, 13):
+        u.SetCursorPos(x1 + (x2 - x1) * i // 12, y1 + (y2 - y1) * i // 12)
+        time.sleep(0.02)
+    u.mouse_event(4, 0, 0, 0, 0)
+
+
+class _KI(ctypes.Structure):
+    _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort), ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _MI(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long), ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _IU(ctypes.Union):
+    _fields_ = [("ki", _KI), ("mi", _MI)]
+
+
+class _IN(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("u", _IU)]
+
+
+VKEYS = {"enter": 0x0D, "return": 0x0D, "space": 0x20, "esc": 0x1B, "escape": 0x1B, "tab": 0x09, "shift": 0x10, "ctrl": 0x11,
+         "control": 0x11, "alt": 0x12, "win": 0x5B, "backspace": 0x08, "delete": 0x2E, "del": 0x2E, "up": 0x26, "down": 0x28,
+         "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22, "insert": 0x2D}
+VKEYS.update({"f%d" % i: 0x6F + i for i in range(1, 13)})
+EXT_KEYS = {0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x21, 0x22, 0x2D, 0x2E, 0x5B}
+
+
+def _vk(name):
+    n = name.strip().lower()
+    if n in VKEYS:
+        return VKEYS[n]
+    if len(n) == 1:
+        r = ctypes.windll.user32.VkKeyScanW(ord(n))
+        return (r & 0xFF) if r != -1 else None
+    return None
+
+
+def _send(ki):
+    ctypes.windll.user32.SendInput(1, ctypes.byref(_IN(1, _IU(ki=ki))), ctypes.sizeof(_IN))
+
+
+def _key(vk, up):
+    sc = ctypes.windll.user32.MapVirtualKeyW(vk, 0)
+    _send(_KI(0, sc, 0x8 | (0x2 if up else 0) | (0x1 if vk in EXT_KEYS else 0), 0, 0))
+
+
+def _type(text):
+    for ch in text[:400]:
+        for unit in range(0, len(ch.encode("utf-16-le")), 2):
+            code = int.from_bytes(ch.encode("utf-16-le")[unit:unit + 2], "little")
+            _send(_KI(0, code, 0x4, 0, 0))
+            _send(_KI(0, code, 0x4 | 0x2, 0, 0))
+        time.sleep(0.01)
+
+
+def tool_key(arg):
+    vks = [_vk(p) for p in arg.split("+") if p.strip()]
+    if not vks or None in vks:
+        return "Unknown key: " + arg
+    for v in vks:
+        _key(v, False)
+    time.sleep(0.06)
+    for v in reversed(vks):
+        _key(v, True)
+    return "Pressed " + arg
+
+
+def tool_hold(arg):
+    k, _, secs = arg.partition(",")
+    vk, sec = _vk(k), min(max(float(secs or 1), 0.05), 10.0)
+    if vk is None:
+        return "Unknown key: " + k
+    _key(vk, False)
+    try:
+        t_end = time.time() + sec
+        while time.time() < t_end and not _f12():
+            time.sleep(0.05)
+    finally:
+        _key(vk, True)
+    return "Held %s for %.1fs" % (k.strip(), sec)
+
+
+def tool_control(n, a):
+    if not ctl_ok("%s %s" % (n, a)):
+        return "He didn't allow that (or pressed stop)."
+    if n == "CLICK":
+        _click(*_pt(a))
+    elif n == "DCLICK":
+        _click(*_pt(a), n=2)
+    elif n == "RCLICK":
+        _click(*_pt(a), btn="right")
+    elif n == "MOVE":
+        ctypes.windll.user32.SetCursorPos(*_pt(a))
+    elif n == "DRAG":
+        _drag(*_pt(a, 4))
+    elif n == "SCROLL":
+        ctypes.windll.user32.mouse_event(0x800, 0, 0, int(float(re.findall(r"-?\d+(?:\.\d+)?", a)[0]) * 120), 0)
+    elif n == "TYPE":
+        _type(a)
+    elif n == "KEY":
+        return tool_key(a)
+    elif n == "HOLD":
+        return tool_hold(a)
+    return "Done: %s %s" % (n.lower(), a[:80])
+
+
+# --- python scripts / chats
+def _pyexe():
+    for c in ("py", "python"):
+        p = shutil.which(c)
+        if p:
+            try:
+                r = subprocess.run([p, "--version"], capture_output=True, text=True, timeout=6, creationflags=NOWIN)
+                if r.returncode == 0 and "Python 3" in (r.stdout + r.stderr):
+                    return p
+            except Exception:
+                pass
+    return ""
+
+
+def tool_py(code):
+    exe = _pyexe()
+    if not exe:
+        return "No Python is installed on this PC, so scripts can't run (he can install it from python.org)."
+    if int(CFG.get("approve_python", 1)) and not ask_action("She wants to run a Python script", code[:1200]):
+        return "He said no."
+    d = os.path.join(DATA, "sandbox")
+    os.makedirs(d, exist_ok=True)
+    f = os.path.join(d, "run.py")
+    write(f, code)
+    try:
+        r = subprocess.run([exe, "-I", f], cwd=d, capture_output=True, text=True, timeout=20, creationflags=NOWIN)
+    except subprocess.TimeoutExpired:
+        return "Timed out after 20 seconds."
+    out = (r.stdout + ("\n[errors]\n" + r.stderr if r.stderr.strip() else "")).strip()[-3000:]
+    return out or "(no output, exit code %d)" % r.returncode
+
+
+def tool_twitch(ch):
+    ch = ch.strip().lstrip("#@").lower()
+    if not re.fullmatch(r"\w{3,25}", ch):
+        return "Bad channel name."
+    s = socket.create_connection(("irc.chat.twitch.tv", 6667), timeout=8)
+    s.settimeout(2)
+    s.sendall(("NICK justinfan%d\r\nJOIN #%s\r\n" % (random.randint(10000, 99999), ch)).encode())
+    t_end, buf, msgs = time.time() + 8, "", []
+    try:
+        while time.time() < t_end:
+            try:
+                d = s.recv(4096)
+            except socket.timeout:
+                continue
+            if not d:
+                break
+            buf += d.decode("utf-8", "replace")
+            while "\r\n" in buf:
+                line, buf = buf.split("\r\n", 1)
+                if line.startswith("PING"):
+                    s.sendall(b"PONG :tmi.twitch.tv\r\n")
+                m = re.match(r":(\w+)!\S+ PRIVMSG #\w+ :(.*)", line)
+                if m:
+                    msgs.append("%s: %s" % m.groups())
+    finally:
+        s.close()
+    return "\n".join(msgs[-25:]) or "No messages in 8 seconds (quiet chat or the channel is offline)."
+
+
+def tool_discord(cid):
+    tok = str(CFG.get("discord_token") or "").strip()
+    if not tok:
+        return "No Discord bot token is set (Settings > Discord bot token)."
+    cid = re.sub(r"\D", "", cid)
+    req = urllib.request.Request("https://discord.com/api/v10/channels/%s/messages?limit=15" % cid,
+                                 headers={"Authorization": "Bot " + tok,
+                                          "User-Agent": "DiscordBot (https://github.com/MarshalI-ly/Companion, 1.0)"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return "Discord said %d (the bot needs to be in that server with access to the channel)." % e.code
+    return "\n".join("%s: %s" % (m["author"]["username"], m.get("content") or "(attachment/embed)") for m in reversed(data))[-3000:] \
+        or "No messages."
+
+
+def tool_play(goal):
+    if S.get("playing"):
+        return "Already playing."
+    if int(CFG.get("approve_input", 1)) and not ask_action(
+            "She wants to take over and play / do a task", "Goal: %s\nShe looks at the screen and clicks/types for up to 5 minutes. "
+            "Stop her anytime: type /stop or hold F12." % goal):
+        return "He said no."
+    TRUST[0] = time.time() + 300
+    S["playing"], S["stop"] = True, False
+    threading.Thread(target=play_loop, args=(goal,), daemon=True).start()
+    return "Started. It runs on its own now; just say one short line to him."
+
+
+def play_loop(goal):
+    result, model = "stopped", ""
+    try:
+        model = loaded_model() or _ollama_model()
+        hist = []
+        for _ in range(max(1, int(CFG.get("play_max_steps") or 60))):
+            if S.get("stop") or _f12() or time.time() > TRUST[0]:
+                result = "he stopped me or the 5 minutes ran out"
+                break
+            img = shot_b64()
+            msgs = [{"role": "system", "content": persona() + PLAY_SYS % (goal, SHOT["iw"], SHOT["ih"])}] + hist[-6:] + \
+                   [{"role": "user", "content": "Screenshot of the screen now. What next?", "images": [img]}]
+            body = {"model": model, "messages": msgs, "stream": False, "think": False, "keep_alive": keep_alive(),
+                    "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": 0.5, "num_predict": 160}}
+            txt = (http_json(OLLAMA + "/api/chat", body, timeout=180).get("message") or {}).get("content", "")
+            hist += [{"role": "user", "content": "(screenshot)"}, {"role": "assistant", "content": txt}]
+            thought = re.sub(r"\s+", " ", TOOL_RE.sub("", re.sub(r"\[\[\s*DONE.*?\]\]", "", txt, flags=re.S | re.I))).strip()
+            if thought:
+                js("onSys(%s)" % json.dumps("\U0001F3AE " + thought[:140]))
+            for name, arg in TOOL_RE.findall(txt)[:4]:
+                if name.upper() in CONTROL or name.upper() == "WAIT":
+                    tool_exec(name, arg)
+            d = re.search(r"\[\[\s*DONE\s*:?\s*(.*?)\]\]", txt, re.S | re.I)
+            if d:
+                result = d.group(1).strip() or "done"
+                break
+            time.sleep(0.4)
+        else:
+            result = "ran out of steps"
+    except Exception as e:
+        result = "error: %s%s" % (e, " (this model may not support images)" if "400" in str(e) else "")
+    finally:
+        S["playing"], S["stop"], TRUST[0] = False, False, 0
+    try:
+        for _ in range(30):
+            if not S["busy"]:
+                break
+            time.sleep(1)
+        S["busy"] = True
+        worker(model or _ollama_model(), NUDGE_PLAYEND % (goal, result), None, True)
+    except Exception:
+        S["busy"] = False
+
+
+def tool_exec(name, arg):
+    n, a = name.upper(), (arg or "").strip()
+    try:
+        if n == "SEARCH":
+            return tool_search(a)
+        if n == "WEB":
+            return tool_web(a)
+        if n == "REMIND":
+            return tool_remind(a)
+        if n == "CLIPGET":
+            return clip_get()[:3000] or "(clipboard is empty or not text)"
+        if n == "CLIPSET":
+            return "Copied." if clip_set(a) else "Couldn't set the clipboard."
+        if n == "OPEN":
+            return tool_open(a)
+        if n == "CLOSE":
+            return tool_close(a)
+        if n == "MEDIA":
+            return tool_media(a)
+        if n == "TIME":
+            return datetime.now().strftime("%A %d %B %Y, %H:%M")
+        if n == "SYSINFO":
+            return tool_sysinfo()
+        if n == "SCREEN":
+            if not ctl_ok("Take a screenshot to look at the screen"):
+                return "He didn't allow that."
+            TOOL_IMGS.append(shot_b64())
+            return "Screenshot attached (%dx%d pixels; give click coordinates in that space)." % (SHOT["iw"], SHOT["ih"])
+        if n == "WAIT":
+            time.sleep(min(max(float(re.findall(r"[\d.]+", a or "1")[0]), 0), 10))
+            return "Waited."
+        if n in CONTROL:
+            return tool_control(n, a)
+        if n == "PLAY":
+            return tool_play(a)
+        if n == "TWITCH":
+            return tool_twitch(a)
+        if n == "DISCORD":
+            return tool_discord(a)
+    except Exception as e:
+        return "Failed: %s" % e
+    return "Unknown tool."
+
+
+
 def worker(model, user_text, imgs=None, auto=False):
     full, buf, t0 = "", "", time.time()
     try:
@@ -722,9 +1337,11 @@ def worker(model, user_text, imgs=None, auto=False):
                 js("onTok(%s)" % json.dumps(buf))
             blocks = BLOCK_RE.findall(full) if step < 3 else []
             pers = PERSONA_RE.findall(full) if step < 3 else []
-            scan = PERSONA_RE.sub("", BLOCK_RE.sub("", full))
+            pys = PY_RE.findall(full) if step < 3 else []
+            scan = PY_RE.sub("", PERSONA_RE.sub("", BLOCK_RE.sub("", full)))
             calls = FILE_RE.findall(scan) if step < 3 else []
-            if not (calls or blocks or pers):
+            tcalls = TOOL_RE.findall(scan) if step < 3 else []
+            if not (calls or blocks or pers or pys or tcalls):
                 break
             res = []
             for kind, path in calls[:3]:
@@ -734,9 +1351,18 @@ def worker(model, user_text, imgs=None, auto=False):
                 res.append(kind.upper() + " " + path.strip() + ": " + apply_edit(kind, path, content))
             for text in pers[:1]:
                 res.append("PERSONA: " + apply_persona(text))
+            for name, arg in tcalls[:3]:
+                js("onSys(%s)" % json.dumps("She used: " + name.upper() + ((" " + arg.strip()[:60]) if arg and arg.strip() else "")))
+                res.append(name.upper() + ":\n" + tool_exec(name, arg))
+            for code in pys[:1]:
+                js("onSys(%s)" % json.dumps("She wants to run a Python script"))
+                res.append("PY:\n" + tool_py(code))
+            timgs = TOOL_IMGS[:]
+            del TOOL_IMGS[:]
             hist = hist + [{"role": "assistant", "content": full},
-                           {"role": "user", "content": "[Automatic, not from him: results of your file actions]\n"
-                            + "\n\n".join(res) + "\n[Now answer him using these results. Do not mention the tags.]"}]
+                           {"role": "user", "content": "[Automatic, not from him: results of your actions]\n"
+                            + "\n\n".join(res) + "\n[Now answer him using these results. Do not mention the tags.]",
+                            **({"images": timgs} if timgs else {})}]
     except Exception as e:
         S["busy"] = False
         if not auto:
@@ -747,7 +1373,7 @@ def worker(model, user_text, imgs=None, auto=False):
         return
     mood = (MOOD_RE.findall(full) or [""])[-1].lower()
     full = MOOD_RE.sub("", full)
-    clean = FILE_RE.sub("", BLOCK_RE.sub("", PERSONA_RE.sub("", SAVE_RE.sub("", full)))).strip()
+    clean = TOOL_RE.sub("", FILE_RE.sub("", BLOCK_RE.sub("", PERSONA_RE.sub("", PY_RE.sub("", SAVE_RE.sub("", full)))))).strip()
     if auto and (not clean or "[[quiet]]" in clean.lower()):
         S["busy"] = False
         return
@@ -859,7 +1485,7 @@ def smart_loop():
     while True:
         time.sleep(4)
         try:
-            if not S.get("ready") or QUIT[0]:
+            if not S.get("ready") or QUIT[0] or S.get("playing"):
                 continue
             names = _running_names()
             if SU["app"]:
@@ -890,7 +1516,7 @@ def auto_loop():
     while True:
         time.sleep(3)
         try:
-            if S["busy"] or CFG.get("quiet"):
+            if S["busy"] or S.get("playing") or CFG.get("quiet"):
                 continue
             now = time.time()
             every = float(CFG.get("talk_every_min") or 0)
@@ -1213,6 +1839,17 @@ class Api:
             return str(e)
 
     def send(self, text, model="", images=None):
+        if (text or "").strip().lower() == "/stop":
+            S["stop"] = bool(S.get("playing"))
+            TRUST[0] = 0
+            for w in list(ASK.values()):
+                w[1] = "deny"
+                w[0].set()
+            js("onSys('Stopped. She has no control of your PC now.')")
+            return True
+        if S.get("playing"):
+            js("onSys('She is playing right now. Type /stop to take her back.')")
+            return False
         if (text or "").strip().lower() in ("/unload", "/sleep"):
             threading.Thread(target=bye_and_unload, args=("", True), daemon=True).start()
             return True
@@ -1277,6 +1914,13 @@ class Api:
                 M.move(0, M.y)
         except Exception:
             pass
+
+    def act_answer(self, eid, mode):
+        w = ASK.get(eid)
+        if w:
+            w[1] = mode if mode in ("once", "trust", "deny") else "deny"
+            w[0].set()
+        return True
 
     def edit_answer(self, eid, ok):
         w = EDIT_WAIT.get(eid)
@@ -1498,6 +2142,12 @@ function emoKey(e){const b=$('#emo');if(!b||b.style.display!=='block')return fal
  if(e.key==='Enter'||e.key==='Tab'){const t=e.target,x=emoCtx(t);if(x&&emoList[emoSel]){e.preventDefault();emoPut(t,x,EMO[emoList[emoSel]]);return true}}
  if(e.key==='Escape'){emoHide();return true}return false}
 document.addEventListener('focusout',e=>{if(e.target&&e.target.id==='in')setTimeout(emoHide,150)});
+const askEls={};
+const escA=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+window.onAsk=(id,title,detail,trust)=>{const d=document.createElement('div');d.className='msg bot';
+ d.innerHTML='<b>'+escA(title)+'</b><div style="margin:6px 0;font-size:12px;opacity:.8;white-space:pre-wrap;max-height:150px;overflow:auto">'+escA(detail)+'</div><div class="ar" style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn pri" data-m="once">Allow</button>'+(trust?'<button class="btn" data-m="trust">Allow 5 min</button>':'')+'<button class="btn" data-m="deny">Deny</button></div>';
+ d.querySelectorAll('button').forEach(b=>b.onclick=()=>A().act_answer(id,b.dataset.m));askEls[id]=d;$('#log').appendChild(d);scroll();if(typeof openPanel==='function')openPanel()};
+window.onAskDone=(id,m)=>{const d=askEls[id];if(d){const a=d.querySelector('.ar');if(a)a.textContent=m==='deny'?'Denied':'Allowed'+(m==='trust'?' for 5 min':'');delete askEls[id]}};
 """
 
 HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
@@ -1663,8 +2313,8 @@ const NAV=[['chat','Chat','<path d="M21 12a8 8 0 0 1-11.6 7.1L3 21l1.9-6.2A8 8 0
 ['mon','Monitor','<path d="M3 12h4l3-8 4 16 3-8h4"/>'],
 ['cus','Customize','<path d="M4 6h8M18 6h2M4 12h2M12 12h8M4 18h10M20 18h0"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'],
 ['set','Settings','<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>']];
-const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['unload_apps','Unload her when these programs run (names, comma separated)'],['unload_fullscreen','Unload for fullscreen games (1 = on, 0 = off)'],['repo','GitHub repo for updates']];
-const STR=['repo','unload_apps'];
+const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['unload_apps','Unload her when these programs run (names, comma separated)'],['unload_fullscreen','Unload for fullscreen games (1 = on, 0 = off)'],['approve_input','Ask before she controls mouse and keyboard (1 = ask, 0 = never ask)'],['approve_close','Ask before she closes a program (1 = ask, 0 = never ask)'],['approve_python','Ask before she runs Python scripts (1 = ask, 0 = never ask)'],['play_max_steps','Max steps when she plays (one screenshot each)'],['discord_token','Discord bot token (to read Discord channels)'],['repo','GitHub repo for updates']];
+const STR=['repo','unload_apps','discord_token'];
 let CFG={},raw='',botEl=null,busy=false,memCur=null;
 //FACE//
 //SHARED//
@@ -1685,7 +2335,7 @@ const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;
  if(k==='bot'&&SP.idle){const r=document.createElement('div');r.className='brow';const i=document.createElement('img');i.className='mav';i.src=SP.idle;r.append(i,d);$('#log').appendChild(r)}
  else $('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ)\s*:[^\]]*\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[[^\]]*$/,'').trim();
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||busy)return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
@@ -1846,7 +2496,7 @@ let CFG={ui:{}},raw='',botEl=null,busy=false,opened=false,idleT=0;
 //SHARED//
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ)\s*:[^\]]*\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[[^\]]*$/,'').trim();
 function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
 async function openPanel(){if(opened)return;opened=true;$('#av').classList.remove('unread');await A().mini_open(true);requestAnimationFrame(()=>document.body.classList.add('open'));setTimeout(scroll,60);armClose()}
 function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
@@ -2027,5 +2677,6 @@ if __name__ == "__main__":
     threading.Thread(target=sess_background, daemon=True).start()
     threading.Thread(target=auto_loop, daemon=True).start()
     threading.Thread(target=smart_loop, daemon=True).start()
+    threading.Thread(target=reminder_loop, daemon=True).start()
     threading.Thread(target=mini_top_loop, daemon=True).start()
     webview.start(style_titlebar)
