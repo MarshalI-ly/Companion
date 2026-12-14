@@ -2,7 +2,7 @@
 import ctypes, json, os, re, subprocess, sys, threading, time
 import urllib.error, urllib.request, webbrowser
 from datetime import datetime
-import base64, io
+import base64, io, shutil, atexit
 import random
 os.environ["WEBVIEW2_DEFAULT_BACKGROUND_COLOR"] = "00000000"  # transparent webview (mini window)
 import psutil
@@ -182,6 +182,7 @@ def js(code):
 
 def quit_all():
     QUIT[0] = True
+    sess_end()
     for w in list(webview.windows):
         try:
             w.destroy()
@@ -228,6 +229,210 @@ def save_memory(name, text):
     return fn
 
 
+# ---------------------------------------------------------------- sessions (long-term memory)
+# sessions/<start time>/ : meta.json, summary.md (after the session), media/ (images he sent)
+# sessions/log.md        : every time the app was turned on / off, with timestamps
+SESS_DIR = os.path.join(DATA, "sessions")
+os.makedirs(SESS_DIR, exist_ok=True)
+SESS_ID = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+SESS_PATH = os.path.join(SESS_DIR, SESS_ID)
+SESS_LINES, SESS_MEDIA, SESS_ENDED = [], [0], [False]
+SESS_LOCK = threading.Lock()
+NOTICES = []
+GB = 1 << 30
+SESS_CAP, SESS_TRIGGER, SESS_PRUNE = 10 * GB, 9 * GB, 1 * GB  # limit / start deleting at / delete this much
+
+
+def _now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _jload(p, default):
+    try:
+        return json.loads(read(p) or "")
+    except ValueError:
+        return default
+
+
+def sess_log(text, when=None):
+    try:
+        with open(os.path.join(SESS_DIR, "log.md"), "a", encoding="utf-8") as f:
+            f.write(f"- {when or _now()}  {text}\n")
+    except OSError:
+        pass
+
+
+def notice(msg):
+    """Tell him something in the chat (queued until the window is ready)."""
+    sess_log(msg)
+    if S.get("ready"):
+        js("onSys(%s)" % json.dumps(msg))
+    else:
+        NOTICES.append(msg)
+
+
+def sess_meta(**kw):
+    p = os.path.join(SESS_PATH, "meta.json")
+    m = _jload(p, {})
+    m.update(kw)
+    write(p, json.dumps(m))
+
+
+def sess_start():
+    os.makedirs(SESS_PATH, exist_ok=True)
+    sess_meta(start=_now(), last=_now(), end="")
+    sess_log("ON")
+
+
+def sess_add(role, text):
+    """Adds a line to this session's transcript (kept even if he presses Clear)."""
+    with SESS_LOCK:
+        SESS_LINES.append({"t": _now(), "role": role, "text": text})
+        try:
+            write(os.path.join(SESS_PATH, "chat.json"), json.dumps(SESS_LINES, ensure_ascii=False))
+            sess_meta(last=_now())
+        except OSError:
+            pass
+
+
+def sess_media(b64):
+    try:
+        d = os.path.join(SESS_PATH, "media")
+        os.makedirs(d, exist_ok=True)
+        SESS_MEDIA[0] += 1
+        with open(os.path.join(d, f"{datetime.now():%H-%M-%S}_{SESS_MEDIA[0]}.jpg"), "wb") as f:
+            f.write(base64.b64decode(b64))
+        threading.Thread(target=sess_prune, daemon=True).start()
+    except Exception:
+        pass
+
+
+def sess_end():
+    if SESS_ENDED[0]:
+        return
+    SESS_ENDED[0] = True
+    try:
+        sess_meta(end=_now())
+        n = len([l for l in SESS_LINES if l["role"] == "user"])
+        sess_log(f"OFF  ({n} messages from him)")
+    except Exception:
+        pass
+
+
+def _dir_size(p):
+    t = 0
+    for r, _, fs in os.walk(p):
+        for f in fs:
+            try:
+                t += os.path.getsize(os.path.join(r, f))
+            except OSError:
+                pass
+    return t
+
+
+def sess_prune():
+    """Over 9 GB (limit 10 GB): delete the oldest ~1 GB of finished sessions and tell him."""
+    with SESS_LOCK:
+        tot = _dir_size(SESS_DIR)
+        if tot < SESS_TRIGGER:
+            return
+        gone, freed = [], 0
+        for d in sorted(os.listdir(SESS_DIR)):
+            p = os.path.join(SESS_DIR, d)
+            if freed >= SESS_PRUNE:
+                break
+            if d == SESS_ID or not os.path.isdir(p) or not os.path.isfile(os.path.join(p, "summary.md")):
+                continue
+            freed += _dir_size(p)
+            shutil.rmtree(p, ignore_errors=True)
+            gone.append(d)
+    if gone:
+        notice(f"Memory hit {tot / GB:.1f} GB (limit {SESS_CAP // GB} GB), so I deleted my {len(gone)} oldest "
+               f"sessions ({gone[0][:10]} to {gone[-1][:10]}) and freed {freed / GB:.1f} GB.")
+
+
+def _ollama_model():
+    m = loaded_model() or CFG.get("model")
+    if not m:
+        m = (http_json(OLLAMA + "/api/tags", timeout=5).get("models") or [{}])[0].get("name", "")
+    return m
+
+
+def _summarize(folder):
+    """Turns a finished session's raw chat into a short summary; keeps the media, drops the raw text."""
+    cf = os.path.join(folder, "chat.json")
+    lines = _jload(cf, [])
+    meta = _jload(os.path.join(folder, "meta.json"), {})
+    head = f"# Session {meta.get('start', os.path.basename(folder))} to {meta.get('end', '?')}\n"
+    if not any(l.get("role") == "user" for l in lines):
+        write(os.path.join(folder, "summary.md"), head + "(no chat in this session)\n")
+        if os.path.isfile(cf):
+            os.remove(cf)
+        return
+    text = "\n".join(("User: " if l["role"] == "user" else "You: ") + l["text"] for l in lines)
+    if len(text) > 9000:
+        text = text[:3000] + "\n[...]\n" + text[-6000:]
+    body = {"model": _ollama_model(), "stream": False, "think": False, "keep_alive": keep_alive(),
+            "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": 0.3, "num_predict": 350},
+            "messages": [{"role": "user", "content":
+                          "Below is a chat between you (a companion AI) and the user. Write a short summary of it for your own "
+                          "long-term memory: 3 to 6 short bullet lines with the facts, decisions, jokes, mood and anything worth "
+                          "remembering later. Plain text, no intro, no extra commentary.\n\n" + text}]}
+    r = http_json(OLLAMA + "/api/chat", body, timeout=240)
+    summ = (r.get("message", {}).get("content") or "").strip()
+    if not summ:
+        raise RuntimeError("empty summary")
+    write(os.path.join(folder, "summary.md"), head + summ + "\n")
+    os.remove(cf)
+
+
+def sess_background():
+    """At startup: close sessions that were killed, summarise finished ones, prune old ones."""
+    try:
+        for d in sorted(os.listdir(SESS_DIR)):
+            p = os.path.join(SESS_DIR, d)
+            m = _jload(os.path.join(p, "meta.json"), None)
+            if d != SESS_ID and os.path.isdir(p) and m is not None and not m.get("end"):
+                p_meta = os.path.join(p, "meta.json")
+                m["end"] = m.get("last") or m.get("start") or ""
+                write(p_meta, json.dumps(m))
+                sess_log("OFF  (app was closed abruptly)", m["end"])
+    except Exception:
+        pass
+    sess_prune()
+    for _ in range(30):  # wait for Ollama
+        try:
+            http_json(OLLAMA + "/api/tags", timeout=3)
+            break
+        except Exception:
+            time.sleep(4)
+    for d in sorted(os.listdir(SESS_DIR)):
+        p = os.path.join(SESS_DIR, d)
+        if d == SESS_ID or not os.path.isdir(p) or os.path.isfile(os.path.join(p, "summary.md")):
+            continue
+        try:
+            _summarize(p)
+        except Exception:
+            pass  # try again next start
+    sess_prune()
+
+
+def session_notes():
+    out = []
+    try:
+        for d in sorted(os.listdir(SESS_DIR))[::-1]:
+            f = os.path.join(SESS_DIR, d, "summary.md")
+            if d != SESS_ID and os.path.isfile(f):
+                s = read(f).split("\n", 1)[-1].strip()
+                if s and not s.startswith("(no chat"):
+                    out.append(f"[{d[:16].replace('_', ' ')}] " + s[:450])
+            if len(out) >= 4:
+                break
+    except OSError:
+        pass
+    return "\n".join(out[::-1])
+
+
 def build_system(user_text):
     files = sorted(f[:-3] for f in os.listdir(MEM_DIR) if f.endswith(".md"))
     words = set(re.findall(r"[a-z0-9]{4,}", user_text.lower()))
@@ -248,7 +453,8 @@ def build_system(user_text):
                "Leave it out when you feel neutral. Never mention the tag.\n" if any(m in SPRITES for m in MOODS) else "") +
             f"Existing memory files: {', '.join(files)}\n\n## core\n"
             + read(os.path.join(MEM_DIR, "core.md"))[-3000:]
-            + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else ""))
+            + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else "")
+            + ("\n\n# Past sessions (your own summaries of earlier chats, oldest first)\n" + session_notes() if session_notes() else ""))
 
 
 NUDGE_IDLE = ("[Automatic note, not from him: it has been quiet for a while. If you have something natural to say to "
@@ -346,6 +552,7 @@ def worker(model, user_text, imgs=None, auto=False):
                           else "(you decided to say something on your own)"})
         js("onBotStart(true)")
         js("onTok(%s)" % json.dumps(clean))
+    sess_add("assistant", ("[on her own] " if auto else "") + clean)
     S["msgs"].append({"role": "assistant", "content": clean})
     S["last"], S["busy"] = time.time(), False
     js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"], "mood": mood}))
@@ -609,9 +816,17 @@ MOODS = ("smile", "laugh", "smug", "annoyed", "surprised", "sad")
 MOOD_RE = re.compile(r"\[\[\s*mood\s*:\s*(\w+)\s*\]\]", re.I)
 
 
+def _pop_notices():
+    S["ready"] = True
+    n = list(NOTICES)
+    del NOTICES[:]
+    return n
+
+
 class Api:
     def boot(self):
-        return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG, "icon": ICON_URL, "flags": self.flags()}
+        return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG, "icon": ICON_URL, "flags": self.flags(),
+                "notices": _pop_notices()}
 
     def sprites(self):
         global SPRITES
@@ -677,6 +892,7 @@ class Api:
             try:
                 b, t = prep_image(u)
                 imgs.append(b)
+                sess_media(b)
                 thumbs.append(t)
             except Exception:
                 pass
@@ -690,6 +906,7 @@ class Api:
         S["last"] = time.time()
         S["msgs"].append({"role": "user", "content": (text + (" [image attached]" if imgs else "")) if text
                           else "(sent an image)"})
+        sess_add("user", (text + " [image attached]") if imgs and text else (text or "(sent an image)"))
         js("onUser(%s,%s)" % (json.dumps(text), json.dumps(thumbs)))
         js("onBotStart(false)")
         threading.Thread(target=worker, args=(model, text, imgs or None), daemon=True).start()
@@ -1103,7 +1320,7 @@ async function doUpdate(){toast('Checking GitHub...');const r=await A().check_up
 window.onProg=p=>{const e=$('#prog');if(e)e.style.width=p+'%'};
 window.onUpdErr=m=>{$('#modal').classList.remove('on');toast('Update failed: '+m)};
 
-async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='v'+b.version;if(b.icon){const l=$('#logo');l.classList.add('img');l.style.backgroundImage='url('+b.icon+')'}
+async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='v'+b.version;(b.notices||[]).forEach(n=>add('sys',n));if(b.icon){const l=$('#logo');l.classList.add('img');l.style.backgroundImage='url('+b.icon+')'}
  
  $('#aboutv').textContent='Version '+b.version+' - '+(b.frozen?'installed exe':'running from source');
  NAV.forEach(([k,l,svg])=>{const e=document.createElement('button');e.className='nav';e.dataset.v=k;e.innerHTML=`<svg viewBox="0 0 24 24">${svg}</svg>${l}`;e.onclick=()=>show(k);$('#nav').appendChild(e)});
@@ -1226,6 +1443,34 @@ MINI_HTML = MINI_HTML.replace("//FACE//", FACE_JS).replace("//SHARED//", SHARED_
 HTML = HTML.replace("//FACE//", FACE_JS).replace("//SHARED//", SHARED_JS)
 
 
+def _ui(form, fn):
+    try:
+        from System import Action
+        form.Invoke(Action(fn))
+    except Exception:
+        fn()
+
+
+def _mini_fix():
+    """Mini window: real transparency (colour key) + no taskbar button."""
+    for _ in range(40):
+        try:
+            f = M.native
+            if f is not None:
+                from System.Drawing import Color
+                key = Color.FromArgb(1, 0, 1)
+
+                def go():
+                    f.ShowInTaskbar = False
+                    f.BackColor = key
+                    f.TransparencyKey = key
+                _ui(f, go)
+                return
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+
 def style_titlebar():
     time.sleep(1.5)
     try:
@@ -1236,13 +1481,9 @@ def style_titlebar():
                 h = u.LoadImageW(None, ICON_ICO, 1, size, size, 0x10)
                 if h:
                     u.SendMessageW(hwnd, 0x80, kind, h)  # WM_SETICON
-        mh = u.FindWindowW(None, "Marceline mini")
-        if mh:  # keep the floating face out of the taskbar / alt-tab
-            ex = u.GetWindowLongW(mh, -20)
-            u.SetWindowLongW(mh, -20, (ex | 0x80) & ~0x40000)
-            u.ShowWindow(mh, 5)
     except Exception:
         pass
+    _mini_fix()
 
 
 def _on_main_closing():
@@ -1268,5 +1509,8 @@ if __name__ == "__main__":
                               height=MINI_SHUT[1], x=max(0, sw - MINI_SHUT[0] - 30), y=max(0, sh - MINI_SHUT[1] - 90),
                               min_size=(100, 100), frameless=True, easy_drag=False, transparent=True, on_top=True,
                               shadow=False)
+    sess_start()
+    atexit.register(sess_end)
+    threading.Thread(target=sess_background, daemon=True).start()
     threading.Thread(target=auto_loop, daemon=True).start()
     webview.start(style_titlebar)
