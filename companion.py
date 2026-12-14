@@ -698,11 +698,11 @@ def file_tool(kind, path):
 
 
 # ---------------------------------------------------------------- tools (search, reminders, PC control, scripts, chats)
-TOOL_NAMES = ("SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
+TOOL_NAMES = ("WINDOWS|FOCUS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
               "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD")
 TOOL_RE = re.compile(r"\[\[\s*(" + TOOL_NAMES + r")\s*(?::\s*(.*?))?\s*\]\]", re.I | re.S)
 PY_RE = re.compile(r"\[\[\s*PY\s*\]\]\n?(.*?)\[\[\s*/\s*PY\s*\]\]", re.S | re.I)
-CONTROL = {"CLICK", "DCLICK", "RCLICK", "MOVE", "DRAG", "SCROLL", "TYPE", "KEY", "HOLD"}
+CONTROL = {"CLICK", "DCLICK", "RCLICK", "MOVE", "DRAG", "SCROLL", "TYPE", "KEY", "HOLD", "FOCUS"}
 NO_RUN_EXT = (".bat", ".cmd", ".ps1", ".vbs", ".msi", ".scr", ".reg", ".js", ".jse", ".wsf", ".hta", ".com")
 NO_OPEN_NAMES = {"cmd", "powershell", "pwsh", "wscript", "cscript", "regedit", "mshta", "wsl", "bash"}
 NO_CLOSE_NAMES = {"explorer", "system", "svchost", "csrss", "winlogon", "wininit", "services", "lsass", "dwm", "ollama",
@@ -717,8 +717,8 @@ NUDGE_PLAYEND = ("[Automatic note, not from him: you just finished controlling h
 PLAY_SYS = ("\n\n# You are controlling his PC right now\nGoal: %s\nEach turn you get a screenshot (%dx%d pixels; give coordinates in "
             "that space). Write ONE short sentence about what you see and do, then up to 4 action tags, in order: [[CLICK: x,y]] "
             "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: name]] "
-            "[[HOLD: key, seconds]] [[WAIT: seconds]]. When the goal is done, or you are stuck, or something looks unsafe, end "
-            "with [[DONE: one line for him]]. Never use any other tags. Windows tips: Task Manager is [[KEY: ctrl+shift+esc]]; to open any app press [[KEY: win]], then [[TYPE: its name]], then [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him.")
+            "[[HOLD: key, seconds]] [[FOCUS: window name]] [[WAIT: seconds]]. When the goal is done, or you are stuck, or something looks unsafe, end "
+            "with [[DONE: one line for him]]. Never use any other tags. Windows tips: Task Manager is [[KEY: ctrl+shift+esc]]; first check what is already open (the open windows are listed for you, or use [[WINDOWS]]) and switch to it with [[FOCUS: name]], e.g. [[FOCUS: discord]]; only launch an app that is not open, with [[KEY: win]], [[TYPE: its name]], [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him. Before you TYPE or press enter, check the focused window is the right app and click the right text box first; never type into the wrong window.")
 TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs it and gives you the result so you can answer. "
              "Never mention the tags. [[SEARCH: query]] web search. [[WEATHER: place]] weather and forecast. [[WEB: url]] read a web page. [[REMIND: 10 | text]] reminder "
              "(minutes, or 30s, 2h, or a clock time like 17:30; [[REMIND: list]] lists them). [[CLIPGET]] / [[CLIPSET: text]] "
@@ -727,9 +727,10 @@ TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs i
              "[[DISCORD: channel id]] last messages. [[PY]]\ncode\n[[/PY]] runs a Python script (he approves it; never write "
              "malware or hacking tools). PC control, each action needs his approval: [[SCREEN]] look at the screen, [[CLICK: x,y]] "
              "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: ctrl+c]] "
+             "[[WINDOWS]] lists open windows, [[FOCUS: name]] brings one to the front "
              "[[HOLD: w, 2]] (key down for seconds), and [[PLAY: goal]] to take over and play a game or do any task that needs more than one or two actions on his screen "
              "(it runs by itself after one approval, so use it instead of asking him to say continue). After control actions you "
-             "get a fresh screenshot, so chain several actions in one reply. Only use tools when they help or he asks. Windows tips: Task Manager is [[KEY: ctrl+shift+esc]]; to open any app press [[KEY: win]], then [[TYPE: its name]], then [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him.\n")
+             "get a fresh screenshot, so chain several actions in one reply. Only use tools when they help or he asks. Windows tips: Task Manager is [[KEY: ctrl+shift+esc]]; first check what is already open (the open windows are listed for you, or use [[WINDOWS]]) and switch to it with [[FOCUS: name]], e.g. [[FOCUS: discord]]; only launch an app that is not open, with [[KEY: win]], [[TYPE: its name]], [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him. Before you TYPE or press enter, check the focused window is the right app and click the right text box first; never type into the wrong window.\n")
 
 
 def tools_doc():
@@ -1240,7 +1241,8 @@ def tool_hold(arg):
 
 
 def tool_control(n, a):
-    if not ctl_ok("%s %s" % (n, a)):
+    fg = _fg_window() if n in ("TYPE", "KEY", "HOLD") else ""
+    if not ctl_ok("%s %s" % (n, a) + ("\nFocused window right now: " + fg if fg else "")):
         return "He didn't allow that (or pressed stop)."
     if n == "CLICK":
         _click(*_pt(a))
@@ -1256,11 +1258,13 @@ def tool_control(n, a):
         ctypes.windll.user32.mouse_event(0x800, 0, 0, int(float(re.findall(r"-?\d+(?:\.\d+)?", a)[0]) * 120), 0)
     elif n == "TYPE":
         _type(a)
+    elif n == "FOCUS":
+        return tool_focus(a)
     elif n == "KEY":
-        return tool_key(a)
+        return tool_key(a) + " (focused window: %s)" % fg
     elif n == "HOLD":
-        return tool_hold(a)
-    return "Done: %s %s" % (n.lower(), a[:80])
+        return tool_hold(a) + " (focused window: %s)" % fg
+    return "Done: %s %s" % (n.lower(), a[:80]) + (" (focused window: %s)" % fg if fg else "")
 
 
 # --- python scripts / chats
@@ -1366,7 +1370,7 @@ def play_loop(goal):
                 break
             img = shot_b64()
             msgs = [{"role": "system", "content": persona() + PLAY_SYS % (goal, SHOT["iw"], SHOT["ih"])}] + hist[-6:] + \
-                   [{"role": "user", "content": "Screenshot of the screen now. What next?", "images": [img]}]
+                   [{"role": "user", "content": "Screenshot of the screen now (focused window: %s). Open windows: %s. What next?" % (_fg_window(), windows_text()), "images": [img]}]
             body = {"model": model, "messages": msgs, "stream": False, "think": False, "keep_alive": keep_alive(),
                     "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": 0.5, "num_predict": 160}}
             txt = (http_json(OLLAMA + "/api/chat", body, timeout=180).get("message") or {}).get("content", "")
@@ -1413,11 +1417,89 @@ def play_loop(goal):
         S["busy"] = False
 
 
+def open_windows():
+    """Visible top-level windows, front to back: [(handle, title, process)]."""
+    from ctypes import wintypes
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    VP = ctypes.c_void_p
+    u.IsWindowVisible.argtypes = [VP]
+    u.GetWindowTextLengthW.argtypes = [VP]
+    u.GetWindowTextW.argtypes = [VP, ctypes.c_wchar_p, ctypes.c_int]
+    u.GetWindowLongW.argtypes = [VP, ctypes.c_int]
+    u.GetWindowThreadProcessId.argtypes = [VP, ctypes.POINTER(ctypes.c_ulong)]
+    dwm = ctypes.WinDLL("dwmapi")
+    me, out = os.getpid(), []
+
+    def cb(h, _):
+        try:
+            if not u.IsWindowVisible(h) or u.GetWindowTextLengthW(h) <= 0:
+                return True
+            ex = u.GetWindowLongW(h, -20)
+            if (ex & 0x80) and not (ex & 0x40000):  # tool window
+                return True
+            cloaked = ctypes.c_int(0)
+            dwm.DwmGetWindowAttribute(VP(h), 14, ctypes.byref(cloaked), 4)
+            if cloaked.value:
+                return True
+            buf = ctypes.create_unicode_buffer(u.GetWindowTextLengthW(h) + 1)
+            u.GetWindowTextW(h, buf, len(buf))
+            pid = ctypes.c_ulong()
+            u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            title = buf.value.strip()
+            if pid.value != me and title and title != "Program Manager":
+                out.append((h, title, _pname(psutil.Process(pid.value).name())))
+        except Exception:
+            pass
+        return True
+    u.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, VP, VP)(cb), 0)
+    return out
+
+
+def windows_text(n=14):
+    try:
+        return "; ".join("%s [%s]" % (t[:55], p) for _, t, p in open_windows()[:n]) or "(none)"
+    except Exception:
+        return "(unknown)"
+
+
+def tool_focus(name):
+    q = name.strip().lower()
+    if not q:
+        return "Say which window."
+    for h, t, p in open_windows():
+        if q in t.lower() or q in p:
+            u = ctypes.WinDLL("user32", use_last_error=True)
+            VP = ctypes.c_void_p
+            for f in (u.IsIconic, u.BringWindowToTop, u.SetForegroundWindow, u.GetForegroundWindow):
+                f.argtypes = [VP] if f != u.GetForegroundWindow else []
+            u.GetForegroundWindow.restype = VP
+            u.ShowWindow.argtypes = [VP, ctypes.c_int]
+            u.GetWindowThreadProcessId.argtypes = [VP, ctypes.POINTER(ctypes.c_ulong)]
+            u.AttachThreadInput.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int]
+            if u.IsIconic(h):
+                u.ShowWindow(h, 9)
+            fg = u.GetForegroundWindow()
+            cur = ctypes.windll.kernel32.GetCurrentThreadId()
+            t1 = u.GetWindowThreadProcessId(fg, None) if fg else cur
+            if t1 != cur:
+                u.AttachThreadInput(cur, t1, 1)
+            u.BringWindowToTop(h)
+            u.SetForegroundWindow(h)
+            if t1 != cur:
+                u.AttachThreadInput(cur, t1, 0)
+            time.sleep(0.3)
+            return "Now in front: %s [%s]" % (t[:70], p) if (u.GetForegroundWindow() or 0) == h else \
+                "Tried to bring %s to the front, check the screenshot." % t[:70]
+    return "No open window matches '%s'. Open windows: %s" % (name, windows_text())
+
+
 def tool_exec(name, arg):
     n, a = name.upper(), (arg or "").strip()
     try:
         if n == "SEARCH":
             return tool_search(a)
+        if n == "WINDOWS":
+            return "Open windows (front first): " + windows_text(20)
         if n == "WEATHER":
             return tool_weather(a)
         if n == "WEB":
@@ -1442,7 +1524,7 @@ def tool_exec(name, arg):
             if not ctl_ok("Take a screenshot to look at the screen"):
                 return "He didn't allow that."
             TOOL_IMGS.append(shot_b64())
-            return "Screenshot attached (%dx%d pixels; give click coordinates in that space)." % (SHOT["iw"], SHOT["ih"])
+            return "Screenshot attached (%dx%d pixels; give click coordinates in that space). Open windows: %s" % (SHOT["iw"], SHOT["ih"], windows_text())
         if n == "WAIT":
             time.sleep(min(max(float(re.findall(r"[\d.]+", a or "1")[0]), 0), 10))
             return "Waited."
@@ -2517,7 +2599,7 @@ const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;
  if(k==='bot'&&SP.idle){const r=document.createElement('div');r.className='brow';const i=document.createElement('img');i.className='mav';i.src=SP.idle;r.append(i,d);$('#log').appendChild(r)}
  else $('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
@@ -2678,7 +2760,7 @@ let CFG={ui:{}},raw='',botEl=null,busy=false,opened=false,idleT=0;
 //SHARED//
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
 function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
 async function openPanel(){if(opened)return;opened=true;$('#av').classList.remove('unread');await A().mini_open(true);requestAnimationFrame(()=>document.body.classList.add('open'));setTimeout(scroll,60);armClose()}
 function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
