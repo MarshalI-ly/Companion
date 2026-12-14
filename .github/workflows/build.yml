@@ -1,0 +1,26 @@
+name: Release
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Set version from run number
+        shell: bash
+        run: sed -i 's/^APP_VERSION = .*/APP_VERSION = "0.1.${{ github.run_number }}"/' companion.py
+      - run: pip install pyinstaller
+      - run: pyinstaller --onefile --noconsole --name Companion companion.py
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          name: v0.1.${{ github.run_number }}
+          files: dist/Companion.exe
