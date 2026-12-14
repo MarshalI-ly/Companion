@@ -21,10 +21,43 @@ NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 FROZEN = getattr(sys, "frozen", False)
 BASE = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
-MEM_DIR, TOOLS_DIR = (os.path.join(BASE, d) for d in ("memory", "tools"))
-PERS_FILE = os.path.join(BASE, "personality.md")
-CFG_FILE = os.path.join(BASE, "config.json")
-PERSONAS_FILE = os.path.join(BASE, "personas.json")
+# All of her data (memory, personas, settings, sprites, icon) lives in one folder: Documents\\Companion
+DATA = os.path.join(os.path.expanduser("~"), "Documents", "Companion")
+os.makedirs(os.path.join(DATA, "sprites"), exist_ok=True)
+
+
+def _migrate():
+    """First start after the update: copy what used to sit next to the exe into DATA."""
+    import shutil
+    olds = [BASE, os.path.join(BASE, "private"), os.path.join(BASE, "Companion", "private"),
+            os.path.join(BASE, "..", "private")]
+    for d in olds:
+        for n in ("memory", "tools", "sprites"):
+            src, dst = os.path.join(d, n), os.path.join(DATA, n)
+            if os.path.isdir(src) and os.path.abspath(src) != os.path.abspath(dst):
+                try:
+                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                except Exception:
+                    pass
+        for n in ("personality.md", "config.json", "personas.json", "icon.png", "icon.jpg", "icon.jpeg", "icon.ico"):
+            src, dst = os.path.join(d, n), os.path.join(DATA, n)
+            if os.path.isfile(src) and not os.path.exists(dst):
+                try:
+                    shutil.copy2(src, dst)
+                except Exception:
+                    pass
+
+
+try:
+    if not os.path.exists(os.path.join(DATA, ".migrated")):
+        _migrate()
+        open(os.path.join(DATA, ".migrated"), "w").close()
+except Exception:
+    pass
+MEM_DIR, TOOLS_DIR = (os.path.join(DATA, d) for d in ("memory", "tools"))
+PERS_FILE = os.path.join(DATA, "personality.md")
+CFG_FILE = os.path.join(DATA, "config.json")
+PERSONAS_FILE = os.path.join(DATA, "personas.json")
 SLOTS = 10
 for _d in (MEM_DIR, TOOLS_DIR):
     os.makedirs(_d, exist_ok=True)
@@ -385,8 +418,7 @@ del "%~f0"
 
 def find_icon():
     """Custom icon: icon.png / icon.ico next to the exe, or in ..\\private when running from source."""
-    for d in (BASE, os.path.join(BASE, "private"), os.path.join(BASE, "Companion", "private"),
-              os.path.join(BASE, "..", "private")):
+    for d in (DATA,):
         for n in ("icon.png", "icon.jpg", "icon.jpeg", "icon.ico"):
             f = os.path.join(d, n)
             if os.path.isfile(f):
@@ -407,7 +439,7 @@ def icon_assets():
         buf = io.BytesIO()
         im.resize((96, 96), Image.LANCZOS).save(buf, "PNG")
         url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-        ico = os.path.join(BASE, "icon_cache.ico")
+        ico = os.path.join(DATA, "icon_cache.ico")
         im.resize((256, 256), Image.LANCZOS).save(ico, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (256, 256)])
         return url, ico
     except Exception:
@@ -422,9 +454,7 @@ SPRITE_NAMES = {"idle": ("idle", "idle_neutral", "neutral"), "talking": ("talkin
 
 
 def sprite_dir():
-    for d in (os.path.join(BASE, "sprites"), os.path.join(BASE, "private", "sprites"),
-              os.path.join(BASE, "Companion", "private", "sprites"),
-              os.path.join(BASE, "..", "private", "sprites"), os.path.join(BASE, "..", "Companion", "private", "sprites")):
+    for d in (os.path.join(DATA, "sprites"),):
         if os.path.isdir(d):
             return os.path.abspath(d)
     return ""
@@ -466,9 +496,11 @@ def sprite_status():
         return "Face: Pillow is missing (the app must be rebuilt with the new requirements.txt)."
     d = sprite_dir()
     if not d:
-        return ("Face: no sprites folder found. Put your PNGs in  " + os.path.join(BASE, "sprites")
-                + "  (next to Companion.exe) and restart.")
+        return ("Face: no sprites folder found. Put your PNGs in  " + os.path.join(DATA, "sprites")
+                + "  and restart.")
     n = len([f for f in os.listdir(d) if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))])
+    if n == 0:
+        return "Face: the folder  " + d + "  is empty. Put your face images in it (Idle_neutral.png, Mouth_Open.png ...) and restart."
     return f"Face: found {n} images in {d}, but none are named like Idle_neutral.png / Mouth_Open.png."
 
 
@@ -486,7 +518,7 @@ def build_sprites():
         for state, names in SPRITE_NAMES.items():
             if key in names:
                 found[state] = os.path.join(d, f)
-    cache = os.path.join(BASE, "sprites_cache")
+    cache = os.path.join(DATA, "sprites_cache")
     os.makedirs(cache, exist_ok=True)
     out, ims = {}, {}
     for state, f in found.items():
@@ -730,7 +762,7 @@ class Api:
 
     def open_folder(self):
         if hasattr(os, "startfile"):
-            os.startfile(BASE)
+            os.startfile(DATA)
 
     def monitor(self, full=False):
         up, ps = False, []
@@ -746,7 +778,7 @@ class Api:
             pc = {"cpu": psutil.cpu_percent(0.3), "used": (vm.total - vm.available) / 2**30,
                   "total": vm.total / 2**30}
         return {"up": up, "mine": mine, "pc": pc, "gpu": gpu_stats() if full else None, "tps": S["tps"], "idle": int(time.time() - S["last"]),
-                "base": BASE, "ps": [{"name": m["name"], "vram": m.get("size_vram", 0) / 2**30,
+                "base": DATA, "ps": [{"name": m["name"], "vram": m.get("size_vram", 0) / 2**30,
                                       "until": m.get("expires_at", "")[11:19]} for m in ps]}
 
     def check_update(self):
