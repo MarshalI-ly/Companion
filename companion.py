@@ -348,6 +348,17 @@ def _head_only(im, seed=(0.36, 0.62)):
     return out
 
 
+def sprite_status():
+    if Image is None:
+        return "Face: Pillow is missing (the app must be rebuilt with the new requirements.txt)."
+    d = sprite_dir()
+    if not d:
+        return ("Face: no sprites folder found. Put your PNGs in  " + os.path.join(BASE, "sprites")
+                + "  (next to Companion.exe) and restart.")
+    n = len([f for f in os.listdir(d) if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))])
+    return f"Face: found {n} images in {d}, but none are named like Idle_neutral.png / Mouth_Open.png."
+
+
 def build_sprites():
     """Reads PNGs from the sprites folder, makes the background transparent and returns {state: data-url}."""
     d = sprite_dir()
@@ -438,6 +449,9 @@ class Api:
             except Exception:
                 SPRITES = {}
         return SPRITES
+
+    def sprite_info(self):
+        return sprite_status()
 
     def win_min(self):
         webview.windows[0].minimize()
@@ -647,6 +661,9 @@ input[type=range]{accent-color:var(--a);width:180px}
 .sw input:checked+i::after{transform:translateX(18px)}
 #v-chat,#v-pers,#v-mem{display:flex;flex-direction:column;overflow:hidden}
 #log{flex:1;overflow:auto;padding-right:6px;user-select:text}
+.brow{display:flex;gap:10px;align-items:flex-start;margin:8px 0}
+.brow .msg{margin:0}
+.mav{width:40px;height:40px;flex:none;border-radius:50%;object-fit:cover;object-position:50% 30%;background:rgba(255,255,255,.07);border:1px solid var(--line)}
 #av{position:absolute;top:2px;right:30px;width:128px;height:128px;z-index:3;display:none;pointer-events:none}
 #av img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 6px 18px rgba(0,0,0,.5));transition:transform .2s}
 #av.talk img{transform:translateY(-2px) scale(1.02)}
@@ -758,7 +775,7 @@ function setFace(){const im=$('#avi');if(!im||!SP.idle)return;let n='idle';
  if(n!==curFace){curFace=n;im.src=SP[n]||SP.idle}
  const a=$('#av');a.classList.toggle('talk',n.startsWith('talking'));a.classList.toggle('think',n==='thinking')}
 async function initFace(){try{SP=await A().sprites()}catch(e){SP={}}
- if(!SP.idle)return;if(SP.bubble){const b=document.querySelector('#av .bub'),[x,y]=(SP.bubble_pos||'.5,.4').split(',');$('#bubi').src=SP.bubble;b.classList.remove('plain');const d=b.querySelector('.d');d.style.left=(100-x*100)+'%';d.style.top=(y*100)+'%'}
+ if(!SP.idle){try{add('sys',await A().sprite_info())}catch(e){}return}if(SP.bubble){const b=document.querySelector('#av .bub'),[x,y]=(SP.bubble_pos||'.5,.4').split(',');$('#bubi').src=SP.bubble;b.classList.remove('plain');const d=b.querySelector('.d');d.style.left=(100-x*100)+'%';d.style.top=(y*100)+'%'}
  document.body.classList.add('hasav');setFace();setInterval(setFace,150);
  (function bl(){setTimeout(()=>{blinking=true;setFace();setTimeout(()=>{blinking=false;setFace()},140);bl()},2500+Math.random()*3500)})()}
 
@@ -776,13 +793,15 @@ function show(v){document.querySelectorAll('.view').forEach(e=>e.classList.toggl
 
 /* chat */
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
-function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
+function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;
+ if(k==='bot'&&SP.idle){const r=document.createElement('div');r.className='brow';const i=document.createElement('img');i.className='mav';i.src=SP.idle;r.append(i,d);$('#log').appendChild(r)}
+ else $('#log').appendChild(d);scroll();return d}
 const clean=s=>s.replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
 function send(){const t=$('#in').value.trim(),m=$('#model').value;if(!t||busy)return;
  if(!m){toast('Pick a model first (is Ollama running?)');return}
  $('#in').value='';$('#in').style.height='auto';add('user',t);botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();A().send(t,m)}
 window.onTok=t=>{gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw);scroll()};
-window.onDone=p=>{mood=p.mood||'';if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved \u2192 '+f));
+window.onDone=p=>{mood=p.mood||'';{const i=botEl.previousSibling;if(i&&i.classList&&i.classList.contains('mav'))i.src=SP[mood]||SP.idle};if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved \u2192 '+f));
  if(CFG.ui.stats&&p.tps)add('sys',p.tps.toFixed(1)+' tokens/s');busy=false;setTimeout(setFace,400)};
 window.onErr=e=>{busy=false;setFace();botEl.classList.remove('typing');botEl.textContent='\u26A0 '+e;busy=false};
 
