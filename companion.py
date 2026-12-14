@@ -2,6 +2,7 @@
 import ctypes, json, os, re, subprocess, sys, threading, time
 import urllib.error, urllib.request, webbrowser
 from datetime import datetime
+import psutil
 import webview
 
 APP_VERSION = "0.1.0"
@@ -13,18 +14,17 @@ NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 FROZEN = getattr(sys, "frozen", False)
 BASE = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
-MEM_DIR, HIST_DIR, TOOLS_DIR = (os.path.join(BASE, d) for d in ("memory", "history", "tools"))
+MEM_DIR, TOOLS_DIR = (os.path.join(BASE, d) for d in ("memory", "tools"))
 PERS_FILE = os.path.join(BASE, "personality.md")
 CFG_FILE = os.path.join(BASE, "config.json")
-for _d in (MEM_DIR, HIST_DIR, TOOLS_DIR):
+PERSONAS_FILE = os.path.join(BASE, "personas.json")
+SLOTS = 10
+for _d in (MEM_DIR, TOOLS_DIR):
     os.makedirs(_d, exist_ok=True)
 
 DEFAULT_PERSONALITY = """You are a companion AI running locally on the user's PC.
-Name: (give yourself one)
-Personality: (describe it here - tone, humor, how you talk, how you treat the user)
-Rules: (anything you must always / never do)
-
-Edit this file in the Personality tab to change who you are."""
+Personality: (tone, humor, how you talk, how you treat the user)
+Rules: (anything you must always / never do)"""
 
 DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
             "repo": DEFAULT_REPO,
@@ -54,10 +54,72 @@ CFG = {**DEFAULTS, **_c}
 CFG["ui"] = {**DEFAULTS["ui"], **(_c.get("ui") or {})}
 if CFG["repo"] == "MarshalI-ly/local-companion":
     CFG["repo"] = DEFAULT_REPO
-if not os.path.exists(PERS_FILE):
-    write(PERS_FILE, DEFAULT_PERSONALITY)
 if not os.path.exists(os.path.join(MEM_DIR, "core.md")):
     write(os.path.join(MEM_DIR, "core.md"), "# Core memory (always loaded)\n")
+
+def save_personas():
+    write(PERSONAS_FILE + ".tmp", json.dumps(P, indent=2))
+    os.replace(PERSONAS_FILE + ".tmp", PERSONAS_FILE)
+
+
+def load_personas():
+    raw = read(PERSONAS_FILE)
+    try:
+        p = json.loads(raw)
+        if len(p["slots"]) == SLOTS:
+            return p
+    except (ValueError, KeyError, TypeError):
+        pass
+    if raw:  # unreadable file: keep a copy instead of losing it
+        write(PERSONAS_FILE + ".bad", raw)
+    slots = [{"name": "", "gender": "", "text": DEFAULT_PERSONALITY, "prev": None} for _ in range(SLOTS)]
+    old = read(PERS_FILE)  # carry over the single personality from older versions
+    if old and "(give yourself one)" not in old:
+        slots[0]["text"] = old
+    return {"active": 0, "slots": slots}
+
+
+P = load_personas()
+save_personas()
+PROCS = {}
+psutil.cpu_percent(None)  # first call only starts the measurement
+
+
+def persona():
+    s = P["slots"][P["active"]]
+    out = s["text"]
+    if s["name"]:
+        out += f"\nYour name is {s['name']}."
+    if s["gender"]:
+        out += f"\nYour gender is {s['gender']}."
+    return out
+
+
+def model_usage():
+    """CPU and RAM used by Ollama and its model runner processes."""
+    found = {}
+    for p in psutil.process_iter(["name"]):
+        n = (p.info["name"] or "").lower()
+        if "ollama" in n or n.startswith(("llama-server", "llama_server")):
+            found[p.pid] = p
+            try:
+                for c in p.children(recursive=True):
+                    found[c.pid] = c
+            except psutil.Error:
+                pass
+    cpu = ram = 0
+    for pid, p in found.items():
+        p = PROCS.setdefault(pid, p)
+        try:
+            cpu += p.cpu_percent(None)
+            ram += p.memory_info().rss
+        except psutil.Error:
+            pass
+    for pid in list(PROCS):
+        if pid not in found:
+            PROCS.pop(pid, None)
+    return {"cpu": cpu / (psutil.cpu_count() or 1), "ram": ram / 2**30}
+
 
 S = {"msgs": [], "busy": False, "tps": None, "last": time.time()}
 W = None
@@ -118,7 +180,7 @@ def build_system(user_text):
             notes.append(f"## {stem}\n" + read(os.path.join(MEM_DIR, stem + ".md"))[-1500:])
         if len(notes) >= 4:
             break
-    return (read(PERS_FILE) + "\n\n# Your memory\n"
+    return (persona() + "\n\n# Your memory\n"
             "You have a persistent memory folder on this PC. To remember something, write "
             "[[SAVE name: the fact]] anywhere in your reply. Use name 'core' for important facts you always "
             "need, or a short topic name (e.g. 'user_games') for the rest. The app removes these tags and "
@@ -241,18 +303,32 @@ class Api:
         return True
 
     def pers_get(self):
-        v = sorted((f for f in os.listdir(HIST_DIR) if f.startswith("personality_")), reverse=True)
-        return {"text": read(PERS_FILE), "versions": v}
+        return P
 
-    def pers_save(self, text):
-        old = read(PERS_FILE)
-        if old and old != text:
-            write(os.path.join(HIST_DIR, f"personality_{datetime.now():%Y%m%d_%H%M%S}.md"), old)
-        write(PERS_FILE, text)
-        return self.pers_get()
+    def pers_save(self, i, name, gender, text):
+        slot = P["slots"][i]
+        new = {"name": name.strip(), "gender": gender.strip(), "text": text}
+        old = {k: slot[k] for k in new}
+        if old != new:
+            slot["prev"] = old
+            slot.update(new)
+        P["active"] = i
+        save_personas()
+        return P
 
-    def pers_restore(self, name):
-        return self.pers_save(read(os.path.join(HIST_DIR, os.path.basename(name))))
+    def pers_select(self, i):
+        P["active"] = i
+        save_personas()
+        return P
+
+    def pers_undo(self, i):
+        slot = P["slots"][i]
+        if slot["prev"]:
+            cur = {k: slot[k] for k in slot["prev"]}
+            slot.update(slot["prev"])
+            slot["prev"] = cur
+            save_personas()
+        return P
 
     def mem_list(self):
         return sorted(f for f in os.listdir(MEM_DIR) if f.endswith(".md"))
@@ -279,15 +355,21 @@ class Api:
         if hasattr(os, "startfile"):
             os.startfile(BASE)
 
-    def monitor(self):
+    def monitor(self, full=False):
         up, ps = False, []
         try:
             ps = http_json(OLLAMA + "/api/ps", timeout=3).get("models", [])
             up = True
         except Exception:
             pass
-        return {"up": up, "gpu": gpu_stats(), "tps": S["tps"], "idle": int(time.time() - S["last"]),
-                "base": BASE, "ps": [{"name": m["name"], "vram": m.get("size_vram", 0) / 1e9,
+        mine, pc = None, None
+        if full:
+            vm = psutil.virtual_memory()
+            mine = model_usage()
+            pc = {"cpu": psutil.cpu_percent(None), "used": (vm.total - vm.available) / 2**30,
+                  "total": vm.total / 2**30}
+        return {"up": up, "mine": mine, "pc": pc, "gpu": gpu_stats() if full else None, "tps": S["tps"], "idle": int(time.time() - S["last"]),
+                "base": BASE, "ps": [{"name": m["name"], "vram": m.get("size_vram", 0) / 2**30,
                                       "until": m.get("expires_at", "")[11:19]} for m in ps]}
 
     def check_update(self):
@@ -419,15 +501,18 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
   <div class="bar"><textarea id="in" rows="1" placeholder="Message..."></textarea>
   <button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
  <section class="view" id="v-pers"><h2>Personality</h2>
-  <div class="tools"><button class="btn pri" id="psave">Save</button><select id="vers" class="sel"></select>
-  <button class="btn" id="prest">Restore</button></div><textarea id="pers" class="ed"></textarea></section>
+  <div class="tools" id="slots" style="flex-wrap:wrap;gap:6px"></div>
+  <div class="tools"><input class="in" id="pname" placeholder="Name"><input class="in" id="pgender" list="genders" placeholder="Gender / sex">
+  <datalist id="genders"><option>Female</option><option>Male</option><option>Non-binary</option></datalist></div>
+  <div class="tools"><button class="btn pri" id="psave">Save slot</button><button class="btn" id="pundo">Undo last save</button></div>
+  <textarea id="pers" class="ed"></textarea></section>
  <section class="view" id="v-mem"><h2>Memory</h2><div class="split">
   <div class="memside"><div id="memlist"></div><button class="btn" id="mnew">New file</button>
   <button class="btn" id="mopen">Open folder</button></div>
   <div class="memmain"><div class="tools"><button class="btn pri" id="msave">Save file</button>
   <button class="btn" id="mdel">Delete</button><span id="memname" class="mute"></span></div>
   <textarea id="memtxt" class="ed"></textarea></div></div></section>
- <section class="view" id="v-mon"><h2>Monitor</h2><div class="stats" id="stats"></div></section>
+ <section class="view" id="v-mon"><h2>Monitor</h2><div id="stats"></div></section>
  <section class="view" id="v-cus"><h2>Customize</h2>
   <div class="panel"><h3>Theme</h3><div class="chips" id="themes"></div>
    <div class="row"><span>Accent</span><input type="color" id="ca"></div>
@@ -489,8 +574,13 @@ async function act(load){const m=$('#model').value;if(!m)return;toast((load?'Loa
  const e=await A().model_action(m,load);toast(e?'Ollama: '+e:(load?'Loaded ':'Unloaded ')+m)}
 
 /* personality */
-function fillPers(p){$('#pers').value=p.text;const v=$('#vers');v.innerHTML='';p.versions.forEach(x=>{const o=document.createElement('option');o.textContent=x;v.appendChild(o)})}
-async function loadPers(){fillPers(await A().pers_get())}
+let PD=null;
+const form=()=>[$('#pname').value.trim(),$('#pgender').value.trim(),$('#pers').value];
+const dirty=()=>{if(!PD)return false;const s=PD.slots[PD.active],f=form();return f[0]!==s.name||f[1]!==s.gender||f[2]!==s.text};
+function fillPers(p){PD=p;const s=p.slots[p.active],b=$('#slots');$('#pname').value=s.name;$('#pgender').value=s.gender;$('#pers').value=s.text;b.innerHTML='';
+ p.slots.forEach((x,i)=>{const e=document.createElement('button');e.className='btn chip'+(i===p.active?' pri':'');e.textContent=(i+1)+(x.name?'. '+x.name:'');
+  e.onclick=async()=>{if(i===PD.active)return;if(dirty())await A().pers_save(PD.active,...form());fillPers(await A().pers_select(i));toast('Using slot '+(i+1))};b.appendChild(e)})}
+async function loadPers(){if(!dirty())fillPers(await A().pers_get())}
 
 /* memory */
 async function refreshMem(sel){const l=await A().mem_list(),b=$('#memlist');b.innerHTML='';
@@ -500,16 +590,24 @@ async function openMem(n){memCur=n;$('#memtxt').value=await A().mem_read(n);$('#
  document.querySelectorAll('.item').forEach(e=>e.classList.toggle('on',e.textContent===n))}
 
 /* monitor */
-async function poll(){const m=await A().monitor();
+async function poll(){const on=$('#v-mon').classList.contains('active'),m=await A().monitor(on);
  $('#status').textContent=!m.up?'Ollama offline':m.ps.length?m.ps.map(x=>x.name).join(', ')+' loaded':'model asleep';
- if(!$('#v-mon').classList.contains('active'))return;
- const g=m.gpu,c=(l,v,x='')=>`<div class="stat"><span class="mute">${l}</span><b>${v}</b>${x}</div>`,p=m.ps[0];
- $('#stats').innerHTML=c('Ollama',m.up?'Online':'Offline')
- +c('Loaded model',p?esc(p.name):'Asleep',p?`<small class="mute">${p.vram.toFixed(1)} GB VRAM \u00B7 unloads ${p.until}</small>`:'')
- +(g?c('GPU memory',`${(g.used/1024).toFixed(1)} / ${(g.total/1024).toFixed(1)} GB`,`<div class="meter"><i style="width:${100*g.used/g.total}%"></i></div>`)
- +c('GPU load',g.util+'%',`<small class="mute">${g.temp} \u00B0C \u00B7 ${g.power} W</small>`):c('GPU','nvidia-smi not found'))
+ if(!on||!m.pc)return;
+ const g=m.gpu,p=m.ps[0],c=(l,v,x='')=>`<div class="stat"><span class="mute">${l}</span><b>${v}</b>${x}</div>`,
+ bar=n=>`<div class="meter"><i style="width:${Math.min(100,n)}%"></i></div>`;
+ $('#stats').innerHTML='<h3>Used by the model</h3><div class="stats">'
+ +c('Ollama',m.up?'Online':'Offline')
+ +c('Loaded model',p?esc(p.name):'Asleep',p?`<small class="mute">unloads ${p.until}</small>`:'')
+ +c('VRAM',(p?p.vram:0).toFixed(1)+' GB')
+ +c('RAM',m.mine.ram.toFixed(1)+' GB')
+ +c('CPU',m.mine.cpu.toFixed(0)+'%',bar(m.mine.cpu))
  +c('Last reply speed',m.tps?m.tps.toFixed(1)+' tok/s':'-')
- +c('Idle',Math.floor(m.idle/60)+'m '+(m.idle%60)+'s','<small class="mute">'+esc(m.base)+'</small>')}
+ +'</div><hr style="border:0;border-top:1px solid var(--line);margin:22px 0 16px"><h3>My PC</h3><div class="stats">'
+ +c('CPU',m.pc.cpu.toFixed(0)+'%',bar(m.pc.cpu))
+ +c('RAM',`${m.pc.used.toFixed(1)} / ${m.pc.total.toFixed(1)} GB`,bar(100*m.pc.used/m.pc.total))
+ +(g?c('GPU memory',`${(g.used/1024).toFixed(1)} / ${(g.total/1024).toFixed(1)} GB`,bar(100*g.used/g.total))
+ +c('GPU load',g.util+'%',`<small class="mute">${g.temp} \u00B0C, ${g.power} W</small>`):c('GPU','nvidia-smi not found'))
+ +'</div>'}
 
 /* updates */
 async function doUpdate(){toast('Checking GitHub...');const r=await A().check_update();if(r.state!=='new'){toast(r.msg);return}
@@ -537,8 +635,8 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  $('#bref').onclick=refreshModels;$('#bload').onclick=()=>act(true);$('#bunl').onclick=()=>act(false);
  $('#model').onchange=e=>A().save_cfg({model:e.target.value});
  $('#bupd').onclick=$('#bupd2').onclick=doUpdate;
- $('#psave').onclick=async()=>{fillPers(await A().pers_save($('#pers').value));toast('Personality saved')};
- $('#prest').onclick=async()=>{const v=$('#vers').value;if(v){fillPers(await A().pers_restore(v));toast('Restored '+v)}};
+ $('#psave').onclick=async()=>{fillPers(await A().pers_save(PD.active,...form()));toast('Saved slot '+(PD.active+1))};
+ $('#pundo').onclick=async()=>{if(!PD.slots[PD.active].prev){toast('Nothing to undo in this slot');return}fillPers(await A().pers_undo(PD.active));toast('Undone')};
  $('#msave').onclick=async()=>{if(memCur){await A().mem_write(memCur,$('#memtxt').value);toast('Saved '+memCur)}};
  $('#mnew').onclick=async()=>{const n=await ask('New memory file','Name (letters and numbers):',{input:true,ok:'Create'});if(n)refreshMem(await A().mem_new(n))};
  $('#mdel').onclick=async()=>{if(memCur&&await ask('Delete',esc(memCur)+'?',{ok:'Delete'})){await A().mem_del(memCur);memCur=null;$('#memtxt').value='';$('#memname').textContent='';refreshMem()}};
