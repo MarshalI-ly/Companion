@@ -3,8 +3,10 @@ import ctypes, json, os, re, subprocess, sys, threading, time
 import urllib.error, urllib.request, webbrowser
 from datetime import datetime
 import base64, io
+import random
 import psutil
 import webview
+from webview.window import FixPoint
 try:
     from PIL import Image
 except Exception:
@@ -32,6 +34,7 @@ Personality: (tone, humor, how you talk, how you treat the user)
 Rules: (anything you must always / never do)"""
 
 DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
+            "quiet": False, "talk_every_min": 8, "screen_every_s": 60,
             "repo": DEFAULT_REPO,
             "ui": {"theme": "silk", "a": "#a78bfa", "a2": "#f472b6", "blur": 24,
                    "glow": True, "compact": False, "stats": True}}
@@ -125,15 +128,30 @@ def model_usage():
     return {"cpu": cpu / (psutil.cpu_count() or 1), "ram": ram / 2**30}
 
 
-S = {"msgs": [], "busy": False, "tps": None, "last": time.time()}
+S = {"msgs": [], "busy": False, "tps": None, "last": time.time(), "screen": False}
 W = None
+M = None
+QUIT = [False]
+MINI_SHUT, MINI_OPEN = (170, 170), (480, 440)
+SPR_LOCK = threading.Lock()
 
 
 def js(code):
-    try:
-        W.evaluate_js(code)
-    except Exception:
-        pass
+    """Runs JS in every window (main + floating face)."""
+    for w in list(webview.windows):
+        try:
+            w.evaluate_js(code)
+        except Exception:
+            pass
+
+
+def quit_all():
+    QUIT[0] = True
+    for w in list(webview.windows):
+        try:
+            w.destroy()
+        except Exception:
+            pass
 
 
 def http_json(url, data=None, timeout=10):
@@ -198,10 +216,61 @@ def build_system(user_text):
             + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else ""))
 
 
-def worker(model, user_text):
+NUDGE_IDLE = ("[Automatic note, not from him: it has been quiet for a while. If you have something natural to say to "
+              "him (a thought, a joke, a question, a reaction), say it in one or two short sentences in your usual voice. "
+              "If not, reply with exactly [[quiet]].]")
+NUDGE_SCREEN = ("[Automatic note, not from him: this is a screenshot of his screen right now. Only comment if something "
+                "is actually worth a remark (what he is doing, something funny, something he seems stuck on). One or two "
+                "short sentences in your usual voice, no play-by-play. If nothing is worth saying, reply with exactly "
+                "[[quiet]].]")
+
+
+def _b64jpeg(im, q=80):
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=q)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def prep_image(data_url, maxw=1280):
+    """data URL -> (base64 jpeg for the model, small data URL thumbnail for the chat)."""
+    raw = base64.b64decode(data_url.split(",", 1)[1])
+    im = Image.open(io.BytesIO(raw)).convert("RGB")
+    im.thumbnail((maxw, maxw), Image.LANCZOS)
+    th = im.copy()
+    th.thumbnail((220, 220), Image.LANCZOS)
+    return _b64jpeg(im), "data:image/jpeg;base64," + _b64jpeg(th, 70)
+
+
+def grab_screen():
+    try:
+        from PIL import ImageGrab
+        im = ImageGrab.grab().convert("RGB")
+        im.thumbnail((1280, 1280), Image.LANCZOS)
+        return _b64jpeg(im, 75)
+    except Exception as e:
+        js("onSys(%s)" % json.dumps("Couldn't capture the screen: %s" % e))
+        S["screen"] = False
+        js("onFlags(%s)" % json.dumps({"quiet": bool(CFG.get("quiet")), "screen": False}))
+        return None
+
+
+def loaded_model():
+    try:
+        ps = http_json(OLLAMA + "/api/ps", timeout=3).get("models", [])
+        return ps[0]["name"] if ps else ""
+    except Exception:
+        return ""
+
+
+def worker(model, user_text, imgs=None, auto=False):
     full, buf, t0 = "", "", time.time()
     try:
-        msgs = [{"role": "system", "content": build_system(user_text)}] + S["msgs"][-int(CFG["history_msgs"]):]
+        hist = S["msgs"][-int(CFG["history_msgs"]):]
+        if auto:
+            hist = hist + [{"role": "user", "content": user_text, **({"images": imgs} if imgs else {})}]
+        elif imgs and hist:
+            hist = hist[:-1] + [dict(hist[-1], images=imgs)]
+        msgs = [{"role": "system", "content": build_system("" if auto else user_text)}] + hist
         body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
                 "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
         req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), UA)
@@ -214,24 +283,65 @@ def worker(model, user_text):
                 if tok:
                     full += tok
                     buf += tok
-                    if time.time() - t0 > 0.04:
+                    if not auto and time.time() - t0 > 0.04:
                         js("onTok(%s)" % json.dumps(buf))
                         buf, t0 = "", time.time()
                 if j.get("done") and j.get("eval_count") and j.get("eval_duration"):
                     S["tps"] = j["eval_count"] / (j["eval_duration"] / 1e9)
-        if buf:
+        if buf and not auto:
             js("onTok(%s)" % json.dumps(buf))
     except Exception as e:
         S["busy"] = False
-        js("onErr(%s)" % json.dumps(str(e)))
+        if not auto:
+            msg = str(e)
+            if imgs and "400" in msg:
+                msg += "  (this model may not support images)"
+            js("onErr(%s)" % json.dumps(msg))
         return
     mood = (MOOD_RE.findall(full) or [""])[-1].lower()
     full = MOOD_RE.sub("", full)
     clean = SAVE_RE.sub("", full).strip()
+    if auto and (not clean or "[[quiet]]" in clean.lower()):
+        S["busy"] = False
+        return
+    clean = re.sub(r"\[\[\s*quiet\s*\]\]", "", clean, flags=re.I).strip()
     saved = [save_memory(n, t) for n, t in SAVE_RE.findall(full)]
+    if auto:
+        S["msgs"].append({"role": "user", "content": "(you glanced at his screen)" if imgs
+                          else "(you decided to say something on your own)"})
+        js("onBotStart(true)")
+        js("onTok(%s)" % json.dumps(clean))
     S["msgs"].append({"role": "assistant", "content": clean})
     S["last"], S["busy"] = time.time(), False
     js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"], "mood": mood}))
+
+
+def auto_loop():
+    """She talks on her own (quiet mode off) and looks at the screen while sharing is on."""
+    last_screen, next_talk = time.time(), time.time() + 60
+    while True:
+        time.sleep(3)
+        try:
+            if S["busy"] or CFG.get("quiet"):
+                continue
+            now = time.time()
+            every = float(CFG.get("talk_every_min") or 0)
+            if S["screen"] and now - last_screen >= max(20.0, float(CFG.get("screen_every_s") or 60)):
+                last_screen = now
+                m = loaded_model()
+                img = grab_screen() if m else None
+                if m and img:
+                    S["busy"] = True
+                    threading.Thread(target=worker, args=(m, NUDGE_SCREEN, [img], True), daemon=True).start()
+                    next_talk = now + every * 60
+            elif every > 0 and now >= next_talk and now - S["last"] >= every * 30:
+                next_talk = now + every * 60 * (0.7 + random.random() * 0.6)
+                m = loaded_model()
+                if m:
+                    S["busy"] = True
+                    threading.Thread(target=worker, args=(m, NUDGE_IDLE, None, True), daemon=True).start()
+        except Exception:
+            S["busy"] = False
 
 
 def download(url):
@@ -270,12 +380,13 @@ del "%~f0"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     subprocess.Popen(["cmd", "/c", bat], creationflags=NOWIN | 0x200, close_fds=True, env=env)
-    W.destroy()
+    quit_all()
 
 
 def find_icon():
     """Custom icon: icon.png / icon.ico next to the exe, or in ..\\private when running from source."""
-    for d in (BASE, os.path.join(BASE, "..", "private")):
+    for d in (BASE, os.path.join(BASE, "private"), os.path.join(BASE, "Companion", "private"),
+              os.path.join(BASE, "..", "private")):
         for n in ("icon.png", "icon.jpg", "icon.jpeg", "icon.ico"):
             f = os.path.join(d, n)
             if os.path.isfile(f):
@@ -311,7 +422,9 @@ SPRITE_NAMES = {"idle": ("idle", "idle_neutral", "neutral"), "talking": ("talkin
 
 
 def sprite_dir():
-    for d in (os.path.join(BASE, "sprites"), os.path.join(BASE, "..", "private", "sprites")):
+    for d in (os.path.join(BASE, "sprites"), os.path.join(BASE, "private", "sprites"),
+              os.path.join(BASE, "Companion", "private", "sprites"),
+              os.path.join(BASE, "..", "private", "sprites"), os.path.join(BASE, "..", "Companion", "private", "sprites")):
         if os.path.isdir(d):
             return os.path.abspath(d)
     return ""
@@ -439,15 +552,16 @@ MOOD_RE = re.compile(r"\[\[\s*mood\s*:\s*(\w+)\s*\]\]", re.I)
 
 class Api:
     def boot(self):
-        return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG, "icon": ICON_URL}
+        return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG, "icon": ICON_URL, "flags": self.flags()}
 
     def sprites(self):
         global SPRITES
-        if not SPRITES:
-            try:
-                SPRITES = build_sprites()
-            except Exception:
-                SPRITES = {}
+        with SPR_LOCK:
+            if not SPRITES:
+                try:
+                    SPRITES = build_sprites()
+                except Exception:
+                    SPRITES = {}
         return SPRITES
 
     def sprite_info(self):
@@ -466,7 +580,10 @@ class Api:
         return MAXED[0]
 
     def win_close(self):
-        webview.windows[0].destroy()
+        if M is not None:
+            W.hide()  # keeps running as the floating face
+        else:
+            quit_all()
 
     def save_cfg(self, patch):
         ui = patch.pop("ui", None)
@@ -492,13 +609,71 @@ class Api:
         except Exception as e:
             return str(e)
 
-    def send(self, text, model):
+    def send(self, text, model="", images=None):
         if S["busy"]:
             return False
+        text = (text or "").strip()
+        imgs, thumbs = [], []
+        for u in (images or [])[:4]:
+            try:
+                b, t = prep_image(u)
+                imgs.append(b)
+                thumbs.append(t)
+            except Exception:
+                pass
+        if not text and not imgs:
+            return False
+        model = model or loaded_model() or CFG.get("model") or (self.models() or [""])[0]
+        if not model:
+            js("onSys('No model found. Is Ollama running?')")
+            return False
         S["busy"] = True
-        S["msgs"].append({"role": "user", "content": text})
-        threading.Thread(target=worker, args=(model, text), daemon=True).start()
+        S["last"] = time.time()
+        S["msgs"].append({"role": "user", "content": (text + (" [image attached]" if imgs else "")) if text
+                          else "(sent an image)"})
+        js("onUser(%s,%s)" % (json.dumps(text), json.dumps(thumbs)))
+        js("onBotStart(false)")
+        threading.Thread(target=worker, args=(model, text, imgs or None), daemon=True).start()
         return True
+
+    def loaded(self):
+        return bool(loaded_model())
+
+    def flags(self):
+        return {"quiet": bool(CFG.get("quiet")), "screen": bool(S["screen"])}
+
+    def set_flag(self, name, val):
+        if name == "quiet":
+            CFG["quiet"] = bool(val)
+            write(CFG_FILE, json.dumps(CFG, indent=2))
+        elif name == "screen":
+            S["screen"] = bool(val)
+            js("onSys(%s)" % json.dumps(
+                "Screen sharing ON. She looks at your main screen about every %d s and may comment. Click the eye "
+                "again to stop." % int(CFG.get("screen_every_s") or 60) if val else "Screen sharing OFF."))
+        js("onFlags(%s)" % json.dumps(self.flags()))
+        return True
+
+    def mini_open(self, opened):
+        if M is None:
+            return
+        try:
+            w, h = MINI_OPEN if opened else MINI_SHUT
+            M.resize(w, h, FixPoint.SOUTH | FixPoint.EAST)
+            if opened and M.x < 0:
+                M.move(0, M.y)
+        except Exception:
+            pass
+
+    def show_main(self):
+        try:
+            W.show()
+            W.restore()
+        except Exception:
+            pass
+
+    def quit_app(self):
+        quit_all()
 
     def clear(self):
         S["msgs"] = []
@@ -601,6 +776,32 @@ class Api:
         webbrowser.open(url)
 
 
+FACE_JS = r"""let SP={},gotTok=false,lastTok=0,mood='',moodT=0,asleep=false,blinking=false,tf=0,curFace='';
+function setFace(){const im=$('#avi');if(!SP.idle)return;let n='idle';
+ if(busy&&!gotTok)n=SP.thinking?'thinking':'idle';
+ else if(busy||Date.now()-lastTok<350){tf++;n=tf%4<2?'talking':(SP.talking2?'talking2':'idle');if(!SP.talking)n='idle'}
+ else if(asleep&&SP.sleeping)n='sleeping';
+ else if(mood&&SP[mood])n=mood;
+ else if(blinking&&SP.blink)n='blink';
+ if(!im||n===curFace)return;curFace=n;im.src=SP[n]||SP.idle;
+ const a=$('#av');if(a){a.classList.toggle('talk',n.startsWith('talking'));a.classList.toggle('think',n==='thinking')}}
+async function initFace(){try{SP=await A().sprites()}catch(e){SP={}}
+ if(!SP.idle){try{const m=await A().sprite_info();if(window.faceFail)faceFail(m)}catch(e){}return}
+ if(SP.bubble&&$('#bubi')){const b=document.querySelector('#av .bub'),[x,y]=(SP.bubble_pos||'.5,.4').split(',');$('#bubi').src=SP.bubble;b.classList.remove('plain');const d=b.querySelector('.d');d.style.left=(100-x*100)+'%';d.style.top=(y*100)+'%'}
+ setFace();setInterval(setFace,150);
+ (function bl(){setTimeout(()=>{blinking=true;setFace();setTimeout(()=>{blinking=false;setFace()},140);bl()},2500+Math.random()*3500)})()}
+window.faceFail=m=>{if(window.add)add('sys',m)};"""
+
+SHARED_JS = r"""let pending=[],scr=false;
+function renderPend(){const p=$('#pend');p.innerHTML='';pending.forEach((u,i)=>{const d=document.createElement('div');d.className='pi';d.innerHTML='<img src="'+u+'"><b>x</b>';d.querySelector('b').onclick=()=>{pending.splice(i,1);renderPend()};p.appendChild(d)})}
+function addFiles(fs){[...fs].filter(f=>f.type.startsWith('image/')).slice(0,4).forEach(f=>{const r=new FileReader();r.onload=()=>{if(pending.length<4){pending.push(r.result);renderPend()}};r.readAsDataURL(f)})}
+function updFlags(){$('#bscr').classList.toggle('on',scr);$('#bquiet').classList.toggle('on',!!CFG.quiet)}
+window.onFlags=f=>{CFG.quiet=f.quiet;scr=f.screen;updFlags()};
+function wireShared(){$('#battach').onclick=()=>$('#file').click();$('#file').onchange=e=>{addFiles(e.target.files);e.target.value=''};
+ $('#bscr').onclick=()=>A().set_flag('screen',!scr);$('#bquiet').onclick=()=>A().set_flag('quiet',!CFG.quiet);
+ $('#in').addEventListener('paste',e=>{const fs=[...(e.clipboardData.items||[])].filter(i=>i.type.startsWith('image/')).map(i=>i.getAsFile());if(fs.length){e.preventDefault();addFiles(fs)}});
+ document.addEventListener('dragover',e=>e.preventDefault());document.addEventListener('drop',e=>{e.preventDefault();addFiles(e.dataTransfer.files)})}"""
+
 HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 :root{--a:#a78bfa;--a2:#f472b6;--blur:24px;--bg:#0b0b14;--text:#f4f3ff;--mute:rgba(244,243,255,.58);--glass:rgba(255,255,255,.06);--line:rgba(255,255,255,.10)}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -661,23 +862,15 @@ input[type=range]{accent-color:var(--a);width:180px}
 .sw input:checked+i::after{transform:translateX(18px)}
 #v-chat,#v-pers,#v-mem{display:flex;flex-direction:column;overflow:hidden}
 #log{flex:1;overflow:auto;padding-right:6px;user-select:text}
+.btn.on{background:linear-gradient(135deg,var(--a),var(--a2));border:0;color:#0b0b14;font-weight:600}
+#pend{display:flex;gap:8px;flex-wrap:wrap;padding:0 4px}
+#pend:not(:empty){padding:8px 4px}
+#pend .pi{position:relative}#pend img{height:54px;border-radius:8px;display:block}
+#pend b{position:absolute;top:-6px;right:-6px;cursor:pointer;background:#e5484d;border-radius:50%;width:18px;height:18px;text-align:center;font-size:11px;line-height:18px}
+.thumb{display:block;max-height:120px;max-width:240px;border-radius:10px;margin-top:6px}
 .brow{display:flex;gap:10px;align-items:flex-start;margin:8px 0}
 .brow .msg{margin:0}
 .mav{width:40px;height:40px;flex:none;border-radius:50%;object-fit:cover;object-position:50% 30%;background:rgba(255,255,255,.07);border:1px solid var(--line)}
-#av{position:absolute;top:2px;right:30px;width:128px;height:128px;z-index:3;display:none;pointer-events:none}
-#av img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 6px 18px rgba(0,0,0,.5));transition:transform .2s}
-#av.talk img{transform:translateY(-2px) scale(1.02)}
-#av .bub{position:absolute;right:112px;top:-4px;width:120px;display:none}
-#av .bub img{width:100%;height:auto;display:block;transform:scaleX(-1)}
-#av .bub .d{position:absolute;display:flex;gap:5px;transform:translate(-50%,-50%)}
-#av .bub .d i{width:8px;height:8px;border-radius:50%;background:#15131f;animation:dot 1.1s infinite ease-in-out}
-#av .bub .d i:nth-child(2){animation-delay:.18s}#av .bub .d i:nth-child(3){animation-delay:.36s}
-@keyframes dot{0%,80%,100%{transform:translateY(0);opacity:.35}40%{transform:translateY(-4px);opacity:1}}
-#av .bub.plain{width:auto;height:auto;padding:8px 12px;border-radius:14px;background:var(--glass);border:1px solid var(--line)}
-#av .bub.plain img{display:none}#av .bub.plain .d{position:static;transform:none}#av .bub.plain .d i{background:var(--mute)}
-#av.think .bub{display:block}
-body.hasav #av{display:block}
-body.hasav #v-chat #log{padding-right:150px}
 .msg{max-width:78%;width:fit-content;padding:10px 14px;border-radius:18px;margin:8px 0;white-space:pre-wrap;user-select:text;animation:in .25s;word-break:break-word}
 @keyframes in{from{opacity:0;transform:translateY(6px)}}
 .msg.user{margin-left:auto;background:linear-gradient(135deg,color-mix(in srgb,var(--a) 45%,transparent),color-mix(in srgb,var(--a2) 35%,transparent));border:1px solid var(--line)}
@@ -722,8 +915,11 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
  <div class="wc"><button id="wmin" title="Minimize">&#8211;</button><button id="wmax" title="Maximize">&#9633;</button><button id="wx" class="x" title="Close">&#10005;</button></div>
 </header>
 <div class="app"><nav class="side" id="nav"></nav><main class="views">
- <section class="view" id="v-chat"><div id="av"><div class="bub plain"><img id="bubi" alt=""><div class="d"><i></i><i></i><i></i></div></div><img id="avi" alt=""></div><div id="log"></div>
-  <div class="bar"><textarea id="in" rows="1" placeholder="Message..."></textarea>
+ <section class="view" id="v-chat"><div id="log"></div>
+  <div id="pend"></div>
+  <div class="bar"><button class="btn" id="battach" title="Send an image (you can also paste or drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
+  <textarea id="in" rows="1" placeholder="Message..."></textarea>
+  <button class="btn" id="bscr" title="Share your screen with her">&#128065; Screen</button><button class="btn" id="bquiet" title="Quiet mode: she won't talk on her own">&#128263; Quiet</button>
   <button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
  <section class="view" id="v-pers"><h2>Personality</h2>
   <div class="tools" id="slots" style="flex-wrap:wrap;gap:6px"></div>
@@ -764,21 +960,10 @@ const NAV=[['chat','Chat','<path d="M21 12a8 8 0 0 1-11.6 7.1L3 21l1.9-6.2A8 8 0
 ['mon','Monitor','<path d="M3 12h4l3-8 4 16 3-8h4"/>'],
 ['cus','Customize','<path d="M4 6h8M18 6h2M4 12h2M12 12h8M4 18h10M20 18h0"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'],
 ['set','Settings','<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>']];
-const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['repo','GitHub repo for updates']];
-let CFG={},raw='',botEl=null,busy=false,memCur=null,SP={},gotTok=false,lastTok=0,mood='',moodT=0,asleep=false,blinking=false,tf=0,curFace='';
-function setFace(){const im=$('#avi');if(!im||!SP.idle)return;let n='idle';
- if(busy&&!gotTok)n=SP.thinking?'thinking':'idle';
- else if(busy||Date.now()-lastTok<350){tf++;n=tf%4<2?'talking':(SP.talking2?'talking2':'idle');if(!SP.talking)n='idle'}
- else if(asleep&&SP.sleeping)n='sleeping';
- else if(mood&&SP[mood])n=mood;
- else if(blinking&&SP.blink)n='blink';
- if(n!==curFace){curFace=n;im.src=SP[n]||SP.idle}
- const a=$('#av');a.classList.toggle('talk',n.startsWith('talking'));a.classList.toggle('think',n==='thinking')}
-async function initFace(){try{SP=await A().sprites()}catch(e){SP={}}
- if(!SP.idle){try{add('sys',await A().sprite_info())}catch(e){}return}if(SP.bubble){const b=document.querySelector('#av .bub'),[x,y]=(SP.bubble_pos||'.5,.4').split(',');$('#bubi').src=SP.bubble;b.classList.remove('plain');const d=b.querySelector('.d');d.style.left=(100-x*100)+'%';d.style.top=(y*100)+'%'}
- document.body.classList.add('hasav');setFace();setInterval(setFace,150);
- (function bl(){setTimeout(()=>{blinking=true;setFace();setTimeout(()=>{blinking=false;setFace()},140);bl()},2500+Math.random()*3500)})()}
-
+const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['repo','GitHub repo for updates']];
+let CFG={},raw='',botEl=null,busy=false,memCur=null;
+//FACE//
+//SHARED//
 function applyUI(){const u=CFG.ui,r=document.documentElement.style;r.setProperty('--a',u.a);r.setProperty('--a2',u.a2);r.setProperty('--blur',u.blur+'px');
  document.body.classList.toggle('noglow',!u.glow);document.body.classList.toggle('compact',u.compact)}
 function saveUI(){applyUI();clearTimeout(saveUI.t);saveUI.t=setTimeout(()=>A().save_cfg({ui:CFG.ui}),300)}
@@ -797,13 +982,15 @@ function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.t
  if(k==='bot'&&SP.idle){const r=document.createElement('div');r.className='brow';const i=document.createElement('img');i.className='mav';i.src=SP.idle;r.append(i,d);$('#log').appendChild(r)}
  else $('#log').appendChild(d);scroll();return d}
 const clean=s=>s.replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
-function send(){const t=$('#in').value.trim(),m=$('#model').value;if(!t||busy)return;
- if(!m){toast('Pick a model first (is Ollama running?)');return}
- $('#in').value='';$('#in').style.height='auto';add('user',t);botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();A().send(t,m)}
-window.onTok=t=>{gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw);scroll()};
-window.onDone=p=>{mood=p.mood||'';{const i=botEl.previousSibling;if(i&&i.classList&&i.classList.contains('mav'))i.src=SP[mood]||SP.idle};if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved \u2192 '+f));
+function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||busy)return;
+ $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
+window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
+window.onBotStart=()=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace()};
+window.onSys=t=>add('sys',t);
+window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw);scroll()};
+window.onDone=p=>{mood=p.mood||'';if(!botEl)return;{const i=botEl.previousSibling;if(i&&i.classList&&i.classList.contains('mav'))i.src=SP[mood]||SP.idle};if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved → '+f));
  if(CFG.ui.stats&&p.tps)add('sys',p.tps.toFixed(1)+' tokens/s');busy=false;setTimeout(setFace,400)};
-window.onErr=e=>{busy=false;setFace();botEl.classList.remove('typing');botEl.textContent='\u26A0 '+e;busy=false};
+window.onErr=e=>{busy=false;setFace();if(!botEl)return;botEl.classList.remove('typing');botEl.textContent='⚠ '+e};
 
 /* models */
 async function refreshModels(){const n=await A().models(),s=$('#model');s.innerHTML='';
@@ -883,27 +1070,144 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  $('#mdel').onclick=async()=>{if(memCur&&await ask('Delete',esc(memCur)+'?',{ok:'Delete'})){await A().mem_del(memCur);memCur=null;$('#memtxt').value='';$('#memname').textContent='';refreshMem()}};
  $('#mopen').onclick=()=>A().open_folder();
  $('#wmin').onclick=()=>A().win_min();$('#wmax').onclick=()=>A().win_max();$('#wx').onclick=()=>A().win_close();
- applyUI();show('chat');initFace();refreshModels();poll();setInterval(poll,2500)}
+ applyUI();show('chat');initFace();wireShared();scr=b.flags.screen;updFlags();refreshModels();poll();setInterval(poll,2500)}
 window.addEventListener('pywebviewready',init);
 </script></body></html>"""
 
 
+MINI_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
+:root{--a:#a78bfa;--a2:#f472b6;--text:#f4f3ff;--mute:rgba(244,243,255,.58);--glass:rgba(255,255,255,.07);--line:rgba(255,255,255,.12)}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:transparent!important;color:var(--text);font:13.5px/1.4 "Segoe UI Variable","Segoe UI",system-ui,sans-serif}
+button,textarea{font:inherit;color:inherit}
+#av{position:fixed;right:6px;bottom:6px;width:120px;height:120px;cursor:grab;user-select:none}
+#av img#avi{width:100%;height:100%;object-fit:contain;pointer-events:none;filter:drop-shadow(0 6px 14px rgba(0,0,0,.55));animation:bob 4.5s ease-in-out infinite;transition:transform .2s}
+#av.talk img#avi{animation:none;transform:translateY(-2px) scale(1.03)}
+@keyframes bob{50%{transform:translateY(-3px)}}
+#av .dot{position:absolute;top:6px;right:6px;width:14px;height:14px;border-radius:50%;background:linear-gradient(135deg,var(--a),var(--a2));border:2px solid #0b0b14;display:none;pointer-events:none}
+#av.unread .dot{display:block}
+#av .bub{position:absolute;right:62px;top:-46px;width:92px;display:none;pointer-events:none}
+#av .bub img{width:100%;height:auto;display:block;transform:scaleX(-1)}
+#av .bub .d{position:absolute;display:flex;gap:4px;transform:translate(-50%,-50%)}
+#av .bub .d i{width:7px;height:7px;border-radius:50%;background:#15131f;animation:dot 1.1s infinite ease-in-out}
+#av .bub .d i:nth-child(2){animation-delay:.18s}#av .bub .d i:nth-child(3){animation-delay:.36s}
+@keyframes dot{0%,80%,100%{transform:translateY(0);opacity:.35}40%{transform:translateY(-4px);opacity:1}}
+#av .bub.plain{width:auto;padding:6px 10px;border-radius:12px;background:rgba(16,14,28,.9);border:1px solid var(--line);right:70px;top:-20px}
+#av .bub.plain img{display:none}#av .bub.plain .d{position:static;transform:none}#av .bub.plain .d i{background:var(--mute)}
+#av.think .bub{display:block}
+#panel{position:fixed;right:132px;bottom:8px;width:326px;height:422px;display:flex;flex-direction:column;border-radius:20px;background:rgba(16,14,28,.9);border:1px solid var(--line);box-shadow:0 12px 40px rgba(0,0,0,.5);backdrop-filter:blur(18px);opacity:0;transform:translateX(26px) scale(.95);transform-origin:right bottom;pointer-events:none;transition:opacity .25s,transform .28s cubic-bezier(.2,.9,.3,1.1)}
+body.open #panel{opacity:1;transform:none;pointer-events:auto}
+#head{display:flex;align-items:center;gap:4px;padding:10px 12px 6px 16px;font-weight:600}
+#head .sp{flex:1}
+.ib{border:0;background:transparent;width:28px;height:28px;border-radius:8px;cursor:pointer;color:var(--mute);font-size:14px}
+.ib:hover{background:var(--glass);color:var(--text)}
+#log{flex:1;overflow:auto;padding:4px 12px;user-select:text}
+#log::-webkit-scrollbar{width:8px}#log::-webkit-scrollbar-thumb{background:var(--line);border-radius:6px}
+.msg{max-width:88%;width:fit-content;padding:8px 12px;border-radius:16px;margin:6px 0;white-space:pre-wrap;word-break:break-word;animation:in .25s;user-select:text}
+@keyframes in{from{opacity:0;transform:translateY(6px)}}
+.msg.user{margin-left:auto;background:linear-gradient(135deg,color-mix(in srgb,var(--a) 45%,transparent),color-mix(in srgb,var(--a2) 35%,transparent));border:1px solid var(--line)}
+.msg.bot{background:var(--glass);border:1px solid var(--line)}
+.msg.sys{font-size:11.5px;color:var(--mute);padding:0 4px;margin:2px 0}
+.typing:empty::after{content:"\25CF\25CF\25CF";letter-spacing:3px;color:var(--mute);animation:blink 1.2s infinite}
+@keyframes blink{50%{opacity:.3}}
+.thumb{display:block;max-height:100px;max-width:200px;border-radius:10px;margin-top:6px}
+#pend{display:flex;gap:8px;flex-wrap:wrap;padding:0 12px}
+#pend:not(:empty){padding:6px 12px}
+#pend .pi{position:relative}#pend img{height:44px;border-radius:8px;display:block}
+#pend b{position:absolute;top:-6px;right:-6px;cursor:pointer;background:#e5484d;border-radius:50%;width:16px;height:16px;text-align:center;font-size:10px;line-height:16px}
+.bar{display:flex;gap:6px;align-items:flex-end;padding:8px 10px 12px}
+.bar textarea{flex:1;resize:none;max-height:90px;border:1px solid var(--line);background:var(--glass);border-radius:14px;padding:7px 11px;outline:none;user-select:text}
+.btn{border:1px solid var(--line);background:var(--glass);border-radius:999px;height:32px;padding:0 10px;cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:var(--a)}
+.btn.on{background:linear-gradient(135deg,var(--a),var(--a2));border:0;color:#0b0b14}
+.btn.pri{background:linear-gradient(135deg,var(--a),var(--a2));border:0;color:#0b0b14;font-weight:600}
+</style></head><body>
+<div id="av" class="pywebview-drag-region" title="Click: chat. Drag: move. Right-click: open the app"><div class="bub plain"><img id="bubi" alt=""><div class="d"><i></i><i></i><i></i></div></div><img id="avi" alt=""><span class="dot"></span></div>
+<div id="panel">
+ <div id="head"><span>Companion</span><span class="sp"></span><button class="ib" id="mopen" title="Open the app">&#9635;</button><button class="ib" id="mquit" title="Quit Companion">&#9211;</button><button class="ib" id="mx" title="Close chat">&#10005;</button></div>
+ <div id="log"></div>
+ <div id="pend"></div>
+ <div class="bar"><button class="btn" id="battach" title="Send an image (or paste / drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
+ <textarea id="in" rows="1" placeholder="Message..."></textarea>
+ <button class="btn" id="bscr" title="Share your screen with her">&#128065;</button><button class="btn" id="bquiet" title="Quiet mode">&#128263;</button><button class="btn pri" id="bsend">&#10148;</button></div>
+</div>
+<script>
+const $=s=>document.querySelector(s),A=()=>window.pywebview.api;
+let CFG={ui:{}},raw='',botEl=null,busy=false,opened=false,idleT=0;
+//FACE//
+//SHARED//
+const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
+function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
+const clean=s=>s.replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
+function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
+async function openPanel(){if(opened)return;opened=true;$('#av').classList.remove('unread');await A().mini_open(true);requestAnimationFrame(()=>document.body.classList.add('open'));setTimeout(scroll,60);armClose()}
+function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
+function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||busy)return;
+ $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,'',im);armClose()}
+window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
+window.onBotStart=auto=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();if(auto===true)openPanel()};
+window.onSys=t=>add('sys',t);
+window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw);scroll()};
+window.onDone=p=>{mood=p.mood||'';if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};if(botEl){botEl.classList.remove('typing');botEl.textContent=p.text}
+ busy=false;setTimeout(setFace,400);if(!opened)$('#av').classList.add('unread');armClose()};
+window.onErr=e=>{busy=false;setFace();if(!botEl)return;botEl.classList.remove('typing');botEl.textContent='⚠ '+e};
+async function init(){const b=await A().boot();CFG=b.cfg;const r=document.documentElement.style;r.setProperty('--a',CFG.ui.a||'#a78bfa');r.setProperty('--a2',CFG.ui.a2||'#f472b6');
+ scr=b.flags.screen;wireShared();updFlags();initFace();
+ setInterval(async()=>{try{asleep=!(await A().loaded())}catch(e){asleep=true}},3000);
+ const av=$('#av');let dn=null;
+ av.addEventListener('mousedown',e=>{if(e.button===0)dn=[e.screenX,e.screenY]});
+ av.addEventListener('mouseup',e=>{if(dn&&Math.abs(e.screenX-dn[0])+Math.abs(e.screenY-dn[1])<6){opened?closePanel():openPanel()}dn=null});
+ av.addEventListener('contextmenu',e=>{e.preventDefault();A().show_main()});
+ $('#mx').onclick=closePanel;$('#mopen').onclick=()=>A().show_main();$('#mquit').onclick=()=>A().quit_app();
+ $('#bsend').onclick=send;$('#in').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
+ $('#in').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,90)+'px'}}
+window.addEventListener('pywebviewready',init);
+</script></body></html>"""
+MINI_HTML = MINI_HTML.replace("//FACE//", FACE_JS).replace("//SHARED//", SHARED_JS)
+HTML = HTML.replace("//FACE//", FACE_JS).replace("//SHARED//", SHARED_JS)
+
+
 def style_titlebar():
-    time.sleep(1.0)
+    time.sleep(1.5)
     try:
-        hwnd = ctypes.windll.user32.FindWindowW(None, "Companion")
-        if ICON_ICO:
-            u = ctypes.windll.user32
+        u = ctypes.windll.user32
+        hwnd = u.FindWindowW(None, "Companion")
+        if ICON_ICO and hwnd:
             for kind, size in ((1, 32), (0, 16)):  # ICON_BIG, ICON_SMALL
                 h = u.LoadImageW(None, ICON_ICO, 1, size, size, 0x10)
                 if h:
                     u.SendMessageW(hwnd, 0x80, kind, h)  # WM_SETICON
+        mh = u.FindWindowW(None, "Companion mini")
+        if mh:  # keep the floating face out of the taskbar / alt-tab
+            ex = u.GetWindowLongW(mh, -20)
+            u.SetWindowLongW(mh, -20, (ex | 0x80) & ~0x40000)
+            u.ShowWindow(mh, 5)
     except Exception:
         pass
 
 
+def _on_main_closing():
+    if QUIT[0] or M is None:
+        return True
+    try:
+        W.hide()
+    except Exception:
+        return True
+    return False
+
+
 if __name__ == "__main__":
+    try:
+        sw, sh = ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1)
+    except Exception:
+        sw, sh = 1920, 1080
     W = webview.create_window("Companion", html=HTML, js_api=Api(), width=1120, height=740,
                               min_size=(860, 560), background_color="#0b0b14",
                               frameless=True, easy_drag=False)
+    W.events.closing += _on_main_closing
+    M = webview.create_window("Companion mini", html=MINI_HTML, js_api=Api(), width=MINI_SHUT[0],
+                              height=MINI_SHUT[1], x=max(0, sw - MINI_SHUT[0] - 30), y=max(0, sh - MINI_SHUT[1] - 90),
+                              min_size=(100, 100), frameless=True, easy_drag=False, transparent=True, on_top=True,
+                              shadow=False)
+    threading.Thread(target=auto_loop, daemon=True).start()
     webview.start(style_titlebar)
