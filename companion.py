@@ -451,6 +451,10 @@ def build_system(user_text):
                f"{', '.join(m for m in MOODS if m in SPRITES)}, whenever you feel something. Pick whatever fits how you actually feel "
                "about what was said (funny = laugh, teasing = smug, bothered = annoyed, etc.), as often as you like. "
                "Leave it out when you feel neutral. Never mention the tag.\n" if any(m in SPRITES for m in MOODS) else "") +
+            "\n# Files\nYou can look at files on his PC (read-only). Write [[LS: C:\\path]] to list a folder, [[LS: drives]] to list drives, "
+            "[[READ: C:\\path\\file.txt]] to read a text file. Your own files (personality, memory, sessions, config) are in "
+            + DATA + " (also [[LS: @her]]). His home folder is " + os.path.expanduser("~") + ". Use this when he asks or when it truly helps; "
+            "the app runs the lookup, shows him what you opened, and gives you the result so you can answer. Never mention the tags.\n"
             f"Existing memory files: {', '.join(files)}\n\n## core\n"
             + read(os.path.join(MEM_DIR, "core.md"))[-3000:]
             + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else "")
@@ -503,6 +507,40 @@ def loaded_model():
         return ""
 
 
+FILE_RE = re.compile(r"\[\[\s*(LS|READ)\s*:\s*(.+?)\s*\]\]", re.I)
+
+
+def file_tool(kind, path):
+    """Read-only look at his PC for her: list a folder or read a text file."""
+    raw = path.strip().strip('"').strip("'")
+    low = raw.lower()
+    try:
+        if kind.upper() == "LS" and low in ("drives", "@drives", "pc", "this pc"):
+            if hasattr(os, "listdrives"):
+                return "\n".join(os.listdrives())
+            return "\n".join(c + ":\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(c + ":\\"))
+        p = DATA if low in ("her", "@her", "@me", "my folder") else os.path.expandvars(os.path.expanduser(raw))
+        if kind.upper() == "LS":
+            names = sorted(os.listdir(p), key=lambda n: (not os.path.isdir(os.path.join(p, n)), n.lower()))
+            out = []
+            for n in names[:150]:
+                fp = os.path.join(p, n)
+                try:
+                    out.append(n + ("\\" if os.path.isdir(fp) else "  (%d KB)" % (os.path.getsize(fp) // 1024)))
+                except OSError:
+                    out.append(n + "  (no access)")
+            more = "\n... and %d more" % (len(names) - 150) if len(names) > 150 else ""
+            return (p + "\n" + "\n".join(out) + more)[:2500] or "(empty)"
+        with open(p, "rb") as f:
+            head = f.read(60000)
+        if b"\x00" in head[:2048]:
+            return "(binary file, %d KB, can't read it as text)" % (os.path.getsize(p) // 1024)
+        txt = head.decode("utf-8", "replace")
+        return txt[:3500] + ("\n... (cut, file is longer)" if len(txt) > 3500 or os.path.getsize(p) > 60000 else "")
+    except Exception as e:
+        return "error: %s" % e
+
+
 def worker(model, user_text, imgs=None, auto=False):
     full, buf, t0 = "", "", time.time()
     try:
@@ -511,26 +549,39 @@ def worker(model, user_text, imgs=None, auto=False):
             hist = hist + [{"role": "user", "content": user_text, **({"images": imgs} if imgs else {})}]
         elif imgs and hist:
             hist = hist[:-1] + [dict(hist[-1], images=imgs)]
-        msgs = [{"role": "system", "content": build_system("" if auto else user_text)}] + hist
-        body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
-                "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
-        req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), UA)
-        with urllib.request.urlopen(req, timeout=300) as r:
-            for line in r:
-                if not line.strip():
-                    continue
-                j = json.loads(line)
-                tok = j.get("message", {}).get("content", "")
-                if tok:
-                    full += tok
-                    buf += tok
-                    if not auto and time.time() - t0 > 0.04:
-                        js("onTok(%s)" % json.dumps(buf))
-                        buf, t0 = "", time.time()
-                if j.get("done") and j.get("eval_count") and j.get("eval_duration"):
-                    S["tps"] = j["eval_count"] / (j["eval_duration"] / 1e9)
-        if buf and not auto:
-            js("onTok(%s)" % json.dumps(buf))
+        sysmsg = build_system("" if auto else user_text)
+        for step in range(4):
+            msgs = [{"role": "system", "content": sysmsg}] + hist
+            body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
+                    "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
+            req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), UA)
+            full, buf, t0 = "", "", time.time()
+            with urllib.request.urlopen(req, timeout=300) as r:
+                for line in r:
+                    if not line.strip():
+                        continue
+                    j = json.loads(line)
+                    tok = j.get("message", {}).get("content", "")
+                    if tok:
+                        full += tok
+                        buf += tok
+                        if not auto and time.time() - t0 > 0.04:
+                            js("onTok(%s)" % json.dumps(buf))
+                            buf, t0 = "", time.time()
+                    if j.get("done") and j.get("eval_count") and j.get("eval_duration"):
+                        S["tps"] = j["eval_count"] / (j["eval_duration"] / 1e9)
+            if buf and not auto:
+                js("onTok(%s)" % json.dumps(buf))
+            calls = FILE_RE.findall(full) if step < 3 else []
+            if not calls:
+                break
+            res = []
+            for kind, path in calls[:3]:
+                js("onSys(%s)" % json.dumps("She looked at: " + path.strip()))
+                res.append(kind.upper() + " " + path.strip() + ":\n" + file_tool(kind, path))
+            hist = hist + [{"role": "assistant", "content": full},
+                           {"role": "user", "content": "[Automatic, not from him: results of your file lookups]\n"
+                            + "\n\n".join(res) + "\n[Now answer him using these results. Do not mention the tags.]"}]
     except Exception as e:
         S["busy"] = False
         if not auto:
@@ -541,7 +592,7 @@ def worker(model, user_text, imgs=None, auto=False):
         return
     mood = (MOOD_RE.findall(full) or [""])[-1].lower()
     full = MOOD_RE.sub("", full)
-    clean = SAVE_RE.sub("", full).strip()
+    clean = FILE_RE.sub("", SAVE_RE.sub("", full)).strip()
     if auto and (not clean or "[[quiet]]" in clean.lower()):
         S["busy"] = False
         return
