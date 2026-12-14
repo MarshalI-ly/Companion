@@ -2,8 +2,13 @@
 import ctypes, json, os, re, subprocess, sys, threading, time
 import urllib.error, urllib.request, webbrowser
 from datetime import datetime
+import base64, io
 import psutil
 import webview
+try:
+    from PIL import Image
+except Exception:
+    Image = None
 
 APP_VERSION = "0.1.0"
 DEFAULT_REPO = "MarshalI-ly/Companion"
@@ -262,9 +267,58 @@ del "%~f0"
     W.destroy()
 
 
+def find_icon():
+    """Custom icon: icon.png / icon.ico next to the exe, or in ..\\private when running from source."""
+    for d in (BASE, os.path.join(BASE, "..", "private")):
+        for n in ("icon.png", "icon.jpg", "icon.jpeg", "icon.ico"):
+            f = os.path.join(d, n)
+            if os.path.isfile(f):
+                return os.path.abspath(f)
+    return ""
+
+
+def icon_assets():
+    """Returns (data-url for the in-app logo, .ico path for the window/taskbar), or ('', '')."""
+    f = find_icon()
+    if not f or Image is None:
+        return "", ""
+    try:
+        im = Image.open(f).convert("RGBA")
+        w, h = im.size
+        m = min(w, h)
+        im = im.crop(((w - m) // 2, (h - m) // 2, (w + m) // 2, (h + m) // 2))  # centre square
+        buf = io.BytesIO()
+        im.resize((96, 96), Image.LANCZOS).save(buf, "PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        ico = os.path.join(BASE, "icon_cache.ico")
+        im.resize((256, 256), Image.LANCZOS).save(ico, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (256, 256)])
+        return url, ico
+    except Exception:
+        return "", ""
+
+
+ICON_URL, ICON_ICO = icon_assets()
+MAXED = [False]
+
+
 class Api:
     def boot(self):
-        return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG}
+        return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG, "icon": ICON_URL}
+
+    def win_min(self):
+        webview.windows[0].minimize()
+
+    def win_max(self):
+        w = webview.windows[0]
+        if MAXED[0]:
+            w.restore()
+        else:
+            w.maximize()
+        MAXED[0] = not MAXED[0]
+        return MAXED[0]
+
+    def win_close(self):
+        webview.windows[0].destroy()
 
     def save_cfg(self, patch):
         ui = patch.pop("ui", None)
@@ -414,6 +468,11 @@ button{background:none;border:0;cursor:pointer}
 .o3{width:400px;height:400px;background:var(--a);left:35%;bottom:-200px;animation-delay:-13s;opacity:.3}
 body.noglow .orb{display:none}
 @keyframes float{0%,100%{transform:translate(0,0) scale(1)}33%{transform:translate(60px,40px) scale(1.12)}66%{transform:translate(-40px,70px) scale(.94)}}
+.wc{display:flex;gap:2px;margin-left:8px}
+.wc button{width:38px;height:30px;border:0;border-radius:8px;background:transparent;color:var(--mute);font-size:15px;cursor:pointer;transition:.15s}
+.wc button:hover{background:rgba(255,255,255,.1);color:#fff}
+.wc button.x:hover{background:#e5484d}
+.logo.img{background-size:cover;background-position:center;box-shadow:0 0 12px var(--a)}
 .top{position:relative;z-index:5;display:flex;align-items:center;gap:10px;padding:10px 16px;flex:none}
 .brand{display:flex;align-items:center;gap:8px;font-weight:600;letter-spacing:.3px;margin-right:10px}
 .brand small{color:var(--mute);font-weight:400}
@@ -488,13 +547,14 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 #toast.on{opacity:1;transform:translate(-50%,0)}
 </style></head><body>
 <div class="bg"><div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div></div>
-<header class="top">
- <div class="brand"><span class="logo"></span>Companion <small id="ver"></small></div>
+<header class="top pywebview-drag-region">
+ <div class="brand pywebview-drag-region"><span class="logo" id="logo"></span>Companion <small id="ver"></small></div>
  <select id="model" class="sel"></select>
  <button class="btn" id="bref" title="Refresh models">&#10227;</button>
  <button class="btn" id="bload">Load</button><button class="btn" id="bunl">Unload</button>
- <span id="status" class="mute">connecting...</span>
+ <span id="status" class="mute pywebview-drag-region">connecting...</span>
  <button class="btn pri" id="bupd" style="margin-left:auto">Check for updates</button>
+ <div class="wc"><button id="wmin" title="Minimize">&#8211;</button><button id="wmax" title="Maximize">&#9633;</button><button id="wx" class="x" title="Close">&#10005;</button></div>
 </header>
 <div class="app"><nav class="side" id="nav"></nav><main class="views">
  <section class="view" id="v-chat"><div id="log"></div>
@@ -617,7 +677,8 @@ async function doUpdate(){toast('Checking GitHub...');const r=await A().check_up
 window.onProg=p=>{const e=$('#prog');if(e)e.style.width=p+'%'};
 window.onUpdErr=m=>{$('#modal').classList.remove('on');toast('Update failed: '+m)};
 
-async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='v'+b.version;
+async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='v'+b.version;if(b.icon){const l=$('#logo');l.classList.add('img');l.style.backgroundImage='url('+b.icon+')'}
+ 
  $('#aboutv').textContent='Version '+b.version+' - '+(b.frozen?'installed exe':'running from source');
  NAV.forEach(([k,l,svg])=>{const e=document.createElement('button');e.className='nav';e.dataset.v=k;e.innerHTML=`<svg viewBox="0 0 24 24">${svg}</svg>${l}`;e.onclick=()=>show(k);$('#nav').appendChild(e)});
  Object.entries(THEMES).forEach(([k,[c1,c2]])=>{const e=document.createElement('button');e.className='btn chip';e.textContent=k;e.style.setProperty('--c1',c1);e.style.setProperty('--c2',c2);
@@ -641,6 +702,7 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  $('#mnew').onclick=async()=>{const n=await ask('New memory file','Name (letters and numbers):',{input:true,ok:'Create'});if(n)refreshMem(await A().mem_new(n))};
  $('#mdel').onclick=async()=>{if(memCur&&await ask('Delete',esc(memCur)+'?',{ok:'Delete'})){await A().mem_del(memCur);memCur=null;$('#memtxt').value='';$('#memname').textContent='';refreshMem()}};
  $('#mopen').onclick=()=>A().open_folder();
+ $('#wmin').onclick=()=>A().win_min();$('#wmax').onclick=()=>A().win_max();$('#wx').onclick=()=>A().win_close();
  applyUI();show('chat');refreshModels();poll();setInterval(poll,2500)}
 window.addEventListener('pywebviewready',init);
 </script></body></html>"""
@@ -650,14 +712,18 @@ def style_titlebar():
     time.sleep(1.0)
     try:
         hwnd = ctypes.windll.user32.FindWindowW(None, "Companion")
-        dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
-        dwm(hwnd, 20, ctypes.byref(ctypes.c_int(1)), 4)         # dark title bar
-        dwm(hwnd, 35, ctypes.byref(ctypes.c_int(0x140B0B)), 4)  # caption color (BGR of #0b0b14)
+        if ICON_ICO:
+            u = ctypes.windll.user32
+            for kind, size in ((1, 32), (0, 16)):  # ICON_BIG, ICON_SMALL
+                h = u.LoadImageW(None, ICON_ICO, 1, size, size, 0x10)
+                if h:
+                    u.SendMessageW(hwnd, 0x80, kind, h)  # WM_SETICON
     except Exception:
         pass
 
 
 if __name__ == "__main__":
     W = webview.create_window("Companion", html=HTML, js_api=Api(), width=1120, height=740,
-                              min_size=(860, 560), background_color="#0b0b14")
+                              min_size=(860, 560), background_color="#0b0b14",
+                              frameless=True, easy_drag=False)
     webview.start(style_titlebar)
