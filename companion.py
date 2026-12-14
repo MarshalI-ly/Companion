@@ -70,6 +70,7 @@ Rules: (anything you must always / never do)"""
 
 DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
             "quiet": False, "talk_every_min": 8, "screen_every_s": 60,
+            "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
             "repo": DEFAULT_REPO,
             "ui": {"theme": "silk", "a": "#a78bfa", "a2": "#f472b6", "blur": 24,
                    "glow": True, "compact": False, "stats": True}}
@@ -420,6 +421,10 @@ def sess_background():
         except Exception:
             pass  # try again next start
     sess_prune()
+    try:
+        greet_start()
+    except Exception:
+        S["busy"] = False
 
 
 def session_notes():
@@ -436,6 +441,37 @@ def session_notes():
     except OSError:
         pass
     return "\n".join(out[::-1])
+
+
+def last_session_note():
+    try:
+        for d in sorted(os.listdir(SESS_DIR))[::-1]:
+            f = os.path.join(SESS_DIR, d, "summary.md")
+            if d != SESS_ID and os.path.isfile(f):
+                s = read(f).split("\n", 1)[-1].strip()
+                if s and not s.startswith("(no chat"):
+                    return s[:700]
+    except OSError:
+        pass
+    return ""
+
+
+def greet_start():
+    """After startup she opens the chat herself, picking up from the last session."""
+    for _ in range(90):  # wait for the window
+        if S.get("ready"):
+            break
+        time.sleep(1)
+    if CFG.get("quiet") or S["busy"] or S["msgs"] or find_trigger():
+        return
+    m = _ollama_model()
+    if not m:
+        return
+    note = last_session_note()
+    S["busy"] = True
+    worker(m, NUDGE_START % (("Pick up naturally from your last chat with him, the way a friend would (refer to something from it, "
+                              "don't recite a summary). What you remember of it:\n" + note) if note
+                             else "There is no earlier chat, so just say a short hello."), None, True)
 
 
 def build_system(user_text):
@@ -475,6 +511,13 @@ def build_system(user_text):
 NUDGE_IDLE = ("[Automatic note, not from him: it has been quiet for a while. If you have something natural to say to "
               "him (a thought, a joke, a question, a reaction), say it in one or two short sentences in your usual voice. "
               "If not, reply with exactly [[quiet]].]")
+NUDGE_BYE = ("[Automatic note, not from him: he just opened %s, which needs his GPU, so you are about to be unloaded from memory "
+             "and will go quiet until it closes. Say ONE short goodbye line in your usual voice (like good luck, have fun, see you "
+             "later, fitted to %s). Do not reply with [[quiet]].]")
+NUDGE_BYE_MANUAL = ("[Automatic note, not from him: he asked you to go to sleep, so you are about to be unloaded from memory. "
+                    "Say ONE short goodbye line in your usual voice. Do not reply with [[quiet]].]")
+NUDGE_START = ("[Automatic note, not from him: the app just started and he is here. Open the conversation yourself in one or two short "
+               "sentences, in your usual voice. %s Do not reply with [[quiet]].]")
 NUDGE_SCREEN = ("[Automatic note, not from him: this is a screenshot of his screen right now. Only comment if something "
                 "is actually worth a remark (what he is doing, something funny, something he seems stuck on). One or two "
                 "short sentences in your usual voice, no play-by-play. If nothing is worth saying, reply with exactly "
@@ -721,6 +764,126 @@ def worker(model, user_text, imgs=None, auto=False):
     js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"], "mood": mood}))
 
 
+UNLOAD_IGNORE = {"explorer", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "vlc", "mpv", "mpc-hc64", "wmplayer",
+                 "spotify", "discord", "powerpnt", "applicationframehost", "searchhost", "lockapp", "textinputhost",
+                 "startmenuexperiencehost", "shellexperiencehost", "mstsc", "teams", "zoom"}
+FRIENDLY = {"robloxstudiobeta": "Roblox Studio", "blender": "Blender"}
+SU = {"app": "", "model": "", "cand": ""}
+
+
+def _pname(n):
+    n = (n or "").strip().lower()
+    return n[:-4] if n.endswith(".exe") else n
+
+
+def _watched():
+    return {_pname(x) for x in re.split(r"[,;\n]+", str(CFG.get("unload_apps") or "")) if x.strip()}
+
+
+def _running_names():
+    out = set()
+    for p in psutil.process_iter(["name"]):
+        n = _pname(p.info.get("name"))
+        if n:
+            out.add(n)
+    return out
+
+
+def fullscreen_app():
+    """Name of the program whose window covers a whole monitor (a game), or ''."""
+    try:
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        hw = u.GetForegroundWindow()
+        if not hw:
+            return ""
+        cls = ctypes.create_unicode_buffer(64)
+        u.GetClassNameW(hw, cls, 64)
+        if cls.value in ("Progman", "WorkerW", "Shell_TrayWnd"):
+            return ""
+        r = wintypes.RECT()
+        u.GetWindowRect(hw, ctypes.byref(r))
+
+        class MI(ctypes.Structure):
+            _fields_ = [("cb", ctypes.c_ulong), ("mon", wintypes.RECT), ("work", wintypes.RECT), ("flags", ctypes.c_ulong)]
+        mi = MI()
+        mi.cb = ctypes.sizeof(MI)
+        u.GetMonitorInfoW(u.MonitorFromWindow(hw, 2), ctypes.byref(mi))
+        m = mi.mon
+        if not (r.left <= m.left and r.top <= m.top and r.right >= m.right and r.bottom >= m.bottom):
+            return ""
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(hw, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return ""
+        n = _pname(psutil.Process(pid.value).name())
+        return "" if n in UNLOAD_IGNORE else n
+    except Exception:
+        return ""
+
+
+def find_trigger(names=None):
+    names = _running_names() if names is None else names
+    for w in sorted(_watched()):
+        if w in names:
+            return w
+    return fullscreen_app() if int(CFG.get("unload_fullscreen") or 0) else ""
+
+
+def _pretty(n):
+    return FRIENDLY.get(n, n.replace("_", " "))
+
+
+def bye_and_unload(what="", manual=False):
+    """She says goodbye first, then the model is unloaded from the GPU."""
+    for _ in range(60):
+        if not S["busy"]:
+            break
+        time.sleep(1)
+    m = loaded_model()
+    if not m or S["busy"]:
+        return False
+    S["busy"] = True
+    worker(m, NUDGE_BYE_MANUAL if manual else NUDGE_BYE % (what, what), None, True)
+    time.sleep(1.5)
+    try:
+        http_json(OLLAMA + "/api/generate", {"model": m, "keep_alive": 0}, timeout=60)
+    except Exception:
+        return False
+    SU["model"] = m
+    return True
+
+
+def smart_loop():
+    """Unloads her when a watched program or a fullscreen game starts, reloads when it closes."""
+    while True:
+        time.sleep(4)
+        try:
+            if not S.get("ready") or QUIT[0]:
+                continue
+            names = _running_names()
+            if SU["app"]:
+                if SU["app"] in names:
+                    continue
+                app, m = SU["app"], SU["model"]
+                SU["app"], SU["model"] = "", ""
+                if m:
+                    http_json(OLLAMA + "/api/generate", {"model": m, "keep_alive": keep_alive(),
+                              "options": {"num_ctx": int(CFG["num_ctx"])}}, timeout=300)
+                    S["last"] = time.time()
+                    notice("%s closed, she's back." % _pretty(app))
+                continue
+            t = find_trigger(names)
+            if t and (t in _watched() or t == SU["cand"]):  # games must be seen twice in a row
+                SU["cand"], SU["app"] = "", t
+                if loaded_model() and bye_and_unload(_pretty(t)):
+                    notice("Unloaded her to free the GPU for %s. She comes back when you close it." % _pretty(t))
+            else:
+                SU["cand"] = t
+        except Exception:
+            pass
+
+
 def auto_loop():
     """She talks on her own (quiet mode off) and looks at the screen while sharing is on."""
     last_screen, next_talk = time.time(), time.time() + 60
@@ -769,14 +932,16 @@ def download(url):
         js("onUpdErr(%s)" % json.dumps(str(e)))
         return
     cur, bat = sys.executable, os.path.join(BASE, "_update.bat")
+    kill = f'taskkill /f /im "{os.path.basename(cur)}" >nul 2>&1\n' if FROZEN else ""
     write(bat, f'''@echo off
 set /a n=0
-:retry
+ping -n 4 127.0.0.1 >nul
+{kill}:retry
 ping -n 2 127.0.0.1 >nul
 move /y "{dest}" "{cur}" >nul 2>&1
 if not errorlevel 1 goto done
 set /a n+=1
-if %n% lss 40 goto retry
+if %n% lss 60 goto retry
 exit
 :done
 start "" "{cur}"
@@ -786,6 +951,7 @@ del "%~f0"
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     subprocess.Popen(["cmd", "/c", bat], creationflags=NOWIN | 0x200, close_fds=True, env=env)
     quit_all()
+    threading.Timer(3, lambda: os._exit(0)).start()  # make sure the exe is really gone so the swap can happen
 
 
 def find_icon():
@@ -1047,6 +1213,9 @@ class Api:
             return str(e)
 
     def send(self, text, model="", images=None):
+        if (text or "").strip().lower() in ("/unload", "/sleep"):
+            threading.Thread(target=bye_and_unload, args=("", True), daemon=True).start()
+            return True
         if S["busy"]:
             return False
         text = (text or "").strip()
@@ -1270,7 +1439,33 @@ window.onFlags=f=>{CFG.quiet=f.quiet;scr=f.screen;updFlags()};
 function wireShared(){$('#battach').onclick=()=>$('#file').click();$('#file').onchange=e=>{addFiles(e.target.files);e.target.value=''};
  $('#bscr').onclick=()=>A().set_flag('screen',!scr);$('#bquiet').onclick=()=>A().set_flag('quiet',!CFG.quiet);
  $('#in').addEventListener('paste',e=>{const fs=[...(e.clipboardData.items||[])].filter(i=>i.type.startsWith('image/')).map(i=>i.getAsFile());if(fs.length){e.preventDefault();addFiles(fs)}});
- document.addEventListener('dragover',e=>e.preventDefault());document.addEventListener('drop',e=>{e.preventDefault();addFiles(e.dataTransfer.files)})}"""
+ document.addEventListener('dragover',e=>e.preventDefault());document.addEventListener('drop',e=>{e.preventDefault();addFiles(e.dataTransfer.files)})}
+
+const EMO=Object.assign(Object.create(null),{smile:'😄',smiley:'😃',grin:'😁',laughing:'😆',sweat_smile:'😅',joy:'😂',rofl:'🤣',slight_smile:'🙂',upside_down:'🙃',wink:'😉',blush:'😊',innocent:'😇',heart_eyes:'😍',star_struck:'🤩',kissing_heart:'😘',yum:'😋',stuck_out_tongue:'😛',stuck_out_tongue_winking_eye:'😜',zany_face:'🤪',money_mouth:'🤑',hugging:'🤗',thinking:'🤔',zipper_mouth:'🤐',raised_eyebrow:'🤨',neutral_face:'😐',expressionless:'😑',no_mouth:'😶',smirk:'😏',unamused:'😒',roll_eyes:'🙄',grimacing:'😬',relieved:'😌',pensive:'😔',sleepy:'😪',sleeping:'😴',mask:'😷',sick:'🤢',vomit:'🤮',sneezing:'🤧',hot_face:'🥵',cold_face:'🥶',woozy:'🥴',dizzy_face:'😵',exploding_head:'🤯',cowboy:'🤠',partying_face:'🥳',sunglasses:'😎',nerd:'🤓',monocle:'🧐',confused:'😕',worried:'😟',slight_frown:'🙁',open_mouth:'😮',hushed:'😯',astonished:'😲',flushed:'😳',pleading:'🥺',pleading_face:'🥺',cry:'😢',sob:'😭',fearful:'😨',scream:'😱',cold_sweat:'😰',disappointed:'😞',sweat:'😓',weary:'😩',tired_face:'😫',yawning:'🥱',triumph:'😤',rage:'😡',angry:'😠',cursing:'🤬',smiling_imp:'😈',imp:'👿',skull:'💀',skull_crossbones:'☠️',poop:'💩',clown:'🤡',ghost:'👻',alien:'👽',robot:'🤖',smiling_face_with_tear:'🥲',salute:'🫡',melting_face:'🫠',holding_back_tears:'🥹',smile_cat:'😺',crying_cat:'😿',
+wave:'👋',raised_hand:'✋',ok_hand:'👌',pinching_hand:'🤏',v:'✌️',crossed_fingers:'🤞',metal:'🤘',call_me:'🤙',point_left:'👈',point_right:'👉',point_up:'👆',point_down:'👇',middle_finger:'🖕',thumbsup:'👍',thumbs_up:'👍','+1':'👍',thumbsdown:'👎',thumbs_down:'👎','-1':'👎',fist:'✊',punch:'👊',clap:'👏',raised_hands:'🙌',open_hands:'👐',handshake:'🤝',pray:'🙏',muscle:'💪',eyes:'👀',eye:'👁️',brain:'🧠',tongue:'👅',lips:'👄',shrug:'🤷',facepalm:'🤦',bow:'🙇',dancer:'💃',man_dancing:'🕺',ninja:'🥷',zombie:'🧟',vampire:'🧛',mage:'🧙',fairy:'🧚',genie:'🧞',see_no_evil:'🙈',hear_no_evil:'🙉',speak_no_evil:'🙊',
+heart:'❤️',orange_heart:'🧡',yellow_heart:'💛',green_heart:'💚',blue_heart:'💙',purple_heart:'💜',black_heart:'🖤',white_heart:'🤍',broken_heart:'💔',sparkling_heart:'💖',two_hearts:'💕',heartbeat:'💓',heart_on_fire:'❤️‍🔥',kiss:'💋','100':'💯',hundred:'💯',anger:'💢',boom:'💥',sparkles:'✨',star:'⭐',star2:'🌟',zap:'⚡',fire:'🔥',snowflake:'❄️',droplet:'💧',sweat_drops:'💦',rainbow:'🌈',sunny:'☀️',cloud:'☁️',moon:'🌙',dizzy:'💫',
+tada:'🎉',confetti_ball:'🎊',gift:'🎁',balloon:'🎈',trophy:'🏆',medal:'🏅',crown:'👑',gem:'💎',bell:'🔔',mute:'🔇',speaker:'🔊',headphones:'🎧',microphone:'🎤',musical_note:'🎵',notes:'🎶',video_game:'🎮',joystick:'🕹️',dart:'🎯',game_die:'🎲',computer:'💻',keyboard:'⌨️',computer_mouse:'🖱️',iphone:'📱',bulb:'💡',battery:'🔋',electric_plug:'🔌',wrench:'🔧',hammer:'🔨',gear:'⚙️',lock:'🔒',key:'🔑',link:'🔗',pushpin:'📌',paperclip:'📎',memo:'📝',book:'📖',books:'📚',calendar:'📅',alarm_clock:'⏰',hourglass:'⌛',bomb:'💣',gun:'🔫',knife:'🔪',dagger:'🗡️',crossed_swords:'⚔️',shield:'🛡️',pill:'💊',syringe:'💉',coffin:'⚰️',headstone:'🪦',moyai:'🗿',cap:'🧢',bone:'🦴',broom:'🧹',wastebasket:'🗑️',cigarette:'🚬',
+coffee:'☕',tea:'🍵',beer:'🍺',beers:'🍻',wine_glass:'🍷',cocktail:'🍸',pizza:'🍕',hamburger:'🍔',fries:'🍟',taco:'🌮',cake:'🎂',cookie:'🍪',donut:'🍩',ice_cream:'🍦',apple:'🍎',banana:'🍌',peach:'🍑',eggplant:'🍆',cherries:'🍒',strawberry:'🍓',watermelon:'🍉',avocado:'🥑',popcorn:'🍿',
+dog:'🐶',cat:'🐱',mouse:'🐭',rabbit:'🐰',fox:'🦊',bear:'🐻',panda:'🐼',frog:'🐸',monkey:'🐵',chicken:'🐔',penguin:'🐧',bird:'🐦',duck:'🦆',owl:'🦉',bat:'🦇',wolf:'🐺',horse:'🐴',unicorn:'🦄',bee:'🐝',butterfly:'🦋',snail:'🐌',bug:'🐛',spider:'🕷️',turtle:'🐢',snake:'🐍',dragon:'🐉',whale:'🐋',dolphin:'🐬',fish:'🐟',octopus:'🐙',shark:'🦈',crab:'🦀',
+white_check_mark:'✅',heavy_check_mark:'✔️',check:'✔️',x:'❌',warning:'⚠️',no_entry:'⛔',no_entry_sign:'🚫',question:'❓',exclamation:'❗',bangbang:'‼️',interrobang:'⁉️',zzz:'💤',arrow_right:'➡️',arrow_left:'⬅️',arrow_up:'⬆️',arrow_down:'⬇️',recycle:'♻️',red_circle:'🔴',blue_circle:'🔵',green_circle:'🟢',yellow_circle:'🟡',purple_circle:'🟣',white_circle:'⚪',black_circle:'⚫',new:'🆕',cool:'🆒',ok:'🆗',sos:'🆘'});
+const EMOK=Object.keys(EMO);let emoSel=0,emoList=[];
+const emoHide=()=>{const b=$('#emo');if(b)b.style.display='none'};
+function emoCtx(t){const c=t.selectionStart,m=/(?:^|\s):([a-z0-9_+\-]{2,})$/i.exec(t.value.slice(0,c));return m?{name:m[1].toLowerCase(),start:c-m[1].length-1,end:c}:null}
+function emoPut(t,x,ch){const v=t.value,sp=/^\s/.test(v.slice(x.end))?'':' ';t.value=v.slice(0,x.start)+ch+sp+v.slice(x.end);const p=x.start+ch.length+sp.length;t.setSelectionRange(p,p);emoHide();t.focus()}
+function emoShow(t){const x=emoCtx(t),b=$('#emo');if(!x||!b){emoHide();return}const n=x.name;
+ emoList=EMOK.filter(k=>k.startsWith(n)).sort((a,c)=>a===n?-1:c===n?1:a.length-c.length).slice(0,6);
+ if(emoList.length<6)EMOK.filter(k=>!k.startsWith(n)&&k.includes(n)).slice(0,6-emoList.length).forEach(k=>emoList.push(k));
+ if(!emoList.length){emoHide();return}
+ emoSel=0;b.innerHTML='';emoList.forEach((k,i)=>{const d=document.createElement('div');d.className='eo'+(i?'':' on');d.innerHTML='<span>'+EMO[k]+'</span>:'+k+':';
+  d.onmousedown=e=>{e.preventDefault();const c=emoCtx(t);if(c)emoPut(t,c,EMO[k])};b.appendChild(d)});b.style.display='block'}
+function emoInput(t){const c=t.selectionStart,m=/(?:^|\s):([a-z0-9_+\-]+):$/i.exec(t.value.slice(0,c));
+ if(m&&EMO[m[1].toLowerCase()]){const e=EMO[m[1].toLowerCase()],s=c-m[1].length-2;t.value=t.value.slice(0,s)+e+t.value.slice(c);t.setSelectionRange(s+e.length,s+e.length)}emoShow(t)}
+function emoKey(e){const b=$('#emo');if(!b||b.style.display!=='block')return false;
+ if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();emoSel=(emoSel+(e.key==='ArrowDown'?1:-1)+emoList.length)%emoList.length;[...b.children].forEach((c,i)=>c.classList.toggle('on',i===emoSel));return true}
+ if(e.key==='Enter'||e.key==='Tab'){const t=e.target,x=emoCtx(t);if(x&&emoList[emoSel]){e.preventDefault();emoPut(t,x,EMO[emoList[emoSel]]);return true}}
+ if(e.key==='Escape'){emoHide();return true}return false}
+document.addEventListener('focusout',e=>{if(e.target&&e.target.id==='in')setTimeout(emoHide,150)});
+"""
 
 HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 :root{--a:#a78bfa;--a2:#f472b6;--blur:24px;--bg:#0b0b14;--text:#f4f3ff;--mute:rgba(244,243,255,.58);--glass:rgba(255,255,255,.06);--line:rgba(255,255,255,.10)}
@@ -1350,7 +1545,11 @@ input[type=range]{accent-color:var(--a);width:180px}
 body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 .typing:empty::after{content:"\25CF\25CF\25CF";letter-spacing:3px;color:var(--mute);animation:blink 1.2s infinite}
 @keyframes blink{50%{opacity:.25}}
-.bar{display:flex;gap:10px;align-items:flex-end;padding:8px 8px 8px 16px;margin-top:10px;border-radius:24px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(var(--blur))}
+.bar{position:relative;display:flex;gap:10px;align-items:flex-end;padding:8px 8px 8px 16px;margin-top:10px;border-radius:24px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(var(--blur))}
+#emo{display:none;position:absolute;left:8px;bottom:calc(100% + 6px);min-width:200px;max-width:92%;padding:6px;border-radius:14px;background:rgba(16,14,28,.97);border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.5);z-index:20}
+#emo .eo{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:9px;font-size:13px;cursor:pointer;white-space:nowrap}
+#emo .eo span{font-size:18px}
+#emo .eo.on{background:color-mix(in srgb,var(--a) 30%,transparent)}
 #in{flex:1;background:none;border:0;outline:none;resize:none;max-height:140px;padding:6px 0;user-select:text}
 .tools{display:flex;gap:10px;align-items:center;margin-bottom:12px}
 .ed{flex:1;width:100%;resize:none;border-radius:18px;border:1px solid var(--line);background:var(--glass);backdrop-filter:blur(var(--blur));padding:14px;outline:none;user-select:text;font:13px/1.5 Consolas,monospace}
@@ -1388,7 +1587,7 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 <div class="app"><nav class="side" id="nav"></nav><main class="views">
  <section class="view" id="v-chat"><div id="log"></div>
   <div id="pend"></div>
-  <div class="bar"><button class="btn" id="battach" title="Send an image (you can also paste or drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
+  <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (you can also paste or drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
   <textarea id="in" rows="1" placeholder="Message..."></textarea>
   <button class="btn" id="bscr" title="Share your screen with her">&#128065; Screen</button><button class="btn" id="bquiet" title="Quiet mode: she won't talk on her own">&#128263; Quiet</button>
   <button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
@@ -1431,7 +1630,8 @@ const NAV=[['chat','Chat','<path d="M21 12a8 8 0 0 1-11.6 7.1L3 21l1.9-6.2A8 8 0
 ['mon','Monitor','<path d="M3 12h4l3-8 4 16 3-8h4"/>'],
 ['cus','Customize','<path d="M4 6h8M18 6h2M4 12h2M12 12h8M4 18h10M20 18h0"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'],
 ['set','Settings','<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>']];
-const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['repo','GitHub repo for updates']];
+const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['unload_apps','Unload her when these programs run (names, comma separated)'],['unload_fullscreen','Unload for fullscreen games (1 = on, 0 = off)'],['repo','GitHub repo for updates']];
+const STR=['repo','unload_apps'];
 let CFG={},raw='',botEl=null,busy=false,memCur=null;
 //FACE//
 //SHARED//
@@ -1526,12 +1726,12 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  $('#ca').oninput=e=>{CFG.ui.a=e.target.value;saveUI()};$('#cb').oninput=e=>{CFG.ui.a2=e.target.value;saveUI()};
  $('#blur').oninput=e=>{CFG.ui.blur=+e.target.value;saveUI()};
  ['glow','compact','stats'].forEach(k=>{const e=$('#t_'+k);e.checked=CFG.ui[k];e.onchange=()=>{CFG.ui[k]=e.checked;saveUI()}});
- FIELDS.forEach(([k,l])=>{const r=document.createElement('div');r.className='row';r.innerHTML=`<span>${l}</span><input class="in" id="s_${k}" style="width:${k==='repo'?240:110}px">`;$('#fields').appendChild(r);$('#s_'+k).value=CFG[k]});
- $('#ssave').onclick=()=>{const p={};FIELDS.forEach(([k])=>{const v=$('#s_'+k).value.trim();p[k]=k==='repo'?v:Number(v)});
-  if(FIELDS.some(([k])=>k!=='repo'&&isNaN(p[k]))){toast('Numbers only in the numeric fields');return}Object.assign(CFG,p);A().save_cfg(p);toast('Settings saved')};
+ FIELDS.forEach(([k,l])=>{const r=document.createElement('div');r.className='row';r.innerHTML=`<span>${l}</span><input class="in" id="s_${k}" style="width:${STR.includes(k)?260:110}px">`;$('#fields').appendChild(r);$('#s_'+k).value=CFG[k]});
+ $('#ssave').onclick=()=>{const p={};FIELDS.forEach(([k])=>{const v=$('#s_'+k).value.trim();p[k]=STR.includes(k)?v:Number(v)});
+  if(FIELDS.some(([k])=>!STR.includes(k)&&isNaN(p[k]))){toast('Numbers only in the numeric fields');return}Object.assign(CFG,p);A().save_cfg(p);toast('Settings saved')};
  $('#bsend').onclick=send;$('#bclr').onclick=()=>{A().clear();$('#log').innerHTML=''};
- $('#in').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
- $('#in').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,140)+'px'};
+ $('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
+ $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,140)+'px'};
  $('#bref').onclick=refreshModels;$('#bload').onclick=()=>act(true);$('#bunl').onclick=()=>act(false);
  $('#model').onchange=e=>A().save_cfg({model:e.target.value});
  $('#bupd').onclick=$('#bupd2').onclick=doUpdate;
@@ -1587,7 +1787,11 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
 #pend:not(:empty){padding:6px 12px}
 #pend .pi{position:relative}#pend img{height:44px;border-radius:8px;display:block}
 #pend b{position:absolute;top:-6px;right:-6px;cursor:pointer;background:#e5484d;border-radius:50%;width:16px;height:16px;text-align:center;font-size:10px;line-height:16px}
-.bar{display:flex;gap:6px;align-items:flex-end;padding:8px 10px 12px}
+.bar{position:relative;display:flex;gap:6px;align-items:flex-end;padding:8px 10px 12px}
+#emo{display:none;position:absolute;left:8px;bottom:calc(100% + 6px);min-width:200px;max-width:92%;padding:6px;border-radius:14px;background:rgba(16,14,28,.97);border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.5);z-index:20}
+#emo .eo{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:9px;font-size:13px;cursor:pointer;white-space:nowrap}
+#emo .eo span{font-size:18px}
+#emo .eo.on{background:color-mix(in srgb,var(--a) 30%,transparent)}
 .bar textarea{flex:1;resize:none;max-height:90px;border:1px solid var(--line);background:var(--glass);border-radius:14px;padding:7px 11px;outline:none;user-select:text}
 .btn{border:1px solid var(--line);background:var(--glass);border-radius:999px;height:32px;padding:0 10px;cursor:pointer;white-space:nowrap}
 .btn:hover{border-color:var(--a)}
@@ -1599,7 +1803,7 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
  <div id="head"><span>Marceline</span><span class="sp"></span><button class="ib" id="mopen" title="Open the app">&#9635;</button><button class="ib" id="mquit" title="Quit Marceline">&#9211;</button><button class="ib" id="mx" title="Close chat">&#10005;</button></div>
  <div id="log"></div>
  <div id="pend"></div>
- <div class="bar"><button class="btn" id="battach" title="Send an image (or paste / drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
+ <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (or paste / drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
  <textarea id="in" rows="1" placeholder="Message..."></textarea>
  <button class="btn" id="bscr" title="Share your screen with her">&#128065;</button><button class="btn" id="bquiet" title="Quiet mode">&#128263;</button><button class="btn pri" id="bsend">&#10148;</button></div>
 </div>
@@ -1632,8 +1836,8 @@ async function init(){const b=await A().boot();CFG=b.cfg;const r=document.docume
  document.addEventListener('mouseup',e=>{if(dn&&!drag&&e.button===0){opened?closePanel():openPanel()}dn=null;drag=false});
  av.addEventListener('contextmenu',e=>{e.preventDefault();A().show_main()});
  $('#mx').onclick=closePanel;$('#mopen').onclick=()=>A().show_main();$('#mquit').onclick=()=>A().quit_app();
- $('#bsend').onclick=send;$('#in').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
- $('#in').oninput=e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,90)+'px'}}
+ $('#bsend').onclick=send;$('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
+ $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,90)+'px'}}
 window.addEventListener('pywebviewready',init);
 </script></body></html>"""
 MINI_HTML = MINI_HTML.replace("//FACE//", FACE_JS).replace("//SHARED//", SHARED_JS)
@@ -1749,4 +1953,5 @@ if __name__ == "__main__":
     start_tray()
     threading.Thread(target=sess_background, daemon=True).start()
     threading.Thread(target=auto_loop, daemon=True).start()
+    threading.Thread(target=smart_loop, daemon=True).start()
     webview.start(style_titlebar)
