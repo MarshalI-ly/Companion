@@ -189,6 +189,10 @@ def build_system(user_text):
             "[[SAVE name: the fact]] anywhere in your reply. Use name 'core' for important facts you always "
             "need, or a short topic name (e.g. 'user_games') for the rest. The app removes these tags and "
             "writes them to disk. Only save durable things worth remembering, and never mention the tags.\n"
+            + (f"\n# Your face\nYou have a little face on screen. You control it. Put [[mood:X]] at the end of your reply, where X is one of "
+               f"{', '.join(m for m in MOODS if m in SPRITES)}, whenever you feel something. Pick whatever fits how you actually feel "
+               "about what was said (funny = laugh, teasing = smug, bothered = annoyed, etc.), as often as you like. "
+               "Leave it out when you feel neutral. Never mention the tag.\n" if any(m in SPRITES for m in MOODS) else "") +
             f"Existing memory files: {', '.join(files)}\n\n## core\n"
             + read(os.path.join(MEM_DIR, "core.md"))[-3000:]
             + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else ""))
@@ -221,11 +225,13 @@ def worker(model, user_text):
         S["busy"] = False
         js("onErr(%s)" % json.dumps(str(e)))
         return
+    mood = (MOOD_RE.findall(full) or [""])[-1].lower()
+    full = MOOD_RE.sub("", full)
     clean = SAVE_RE.sub("", full).strip()
     saved = [save_memory(n, t) for n, t in SAVE_RE.findall(full)]
     S["msgs"].append({"role": "assistant", "content": clean})
     S["last"], S["busy"] = time.time(), False
-    js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"]}))
+    js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"], "mood": mood}))
 
 
 def download(url):
@@ -297,13 +303,141 @@ def icon_assets():
         return "", ""
 
 
+SPRITE_NAMES = {"idle": ("idle", "idle_neutral", "neutral"), "talking": ("talking", "mouth_open", "talk"),
+                "talking2": ("talking2", "mouth_half_open", "half_open", "talk2"), "blink": ("blink",),
+                "thinking": ("thinking", "think"), "sleeping": ("sleeping", "sleep", "asleep"),
+                "smile": ("smile", "smiling", "happy"), "laugh": ("laugh", "laughing"), "smug": ("smug",),
+                "annoyed": ("annoyed", "angry"), "surprised": ("surprised",), "sad": ("sad",)}
+
+
+def sprite_dir():
+    for d in (os.path.join(BASE, "sprites"), os.path.join(BASE, "..", "private", "sprites")):
+        if os.path.isdir(d):
+            return os.path.abspath(d)
+    return ""
+
+
+def _transparent(im):
+    from PIL import ImageDraw
+    im = im.convert("RGBA")
+    bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+    bg.alpha_composite(im)  # flatten any existing alpha onto white
+    bg = bg.convert("RGB")
+    w, h = bg.size
+    for p in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+        if bg.getpixel(p)[0] > 235:
+            ImageDraw.floodfill(bg, p, (255, 0, 255), thresh=90)
+    out = bg.convert("RGBA")
+    px, src = out.load(), bg.load()
+    for y in range(h):
+        for x in range(w):
+            if src[x, y] == (255, 0, 255):
+                px[x, y] = (0, 0, 0, 0)
+    return out
+
+
+def _head_only(im, seed=(0.36, 0.62)):
+    """Keep only the connected piece that contains the face (drops thought bubbles etc.)."""
+    from PIL import ImageDraw
+    a = im.split()[3].point(lambda v: 1 if v > 8 else 0)
+    sx, sy = int(seed[0] * im.width), int(seed[1] * im.height)
+    ImageDraw.floodfill(a, (sx, sy), 2)
+    mask = a.point(lambda v: 255 if v == 2 else 0)
+    out = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    out.paste(im, (0, 0), mask)
+    return out
+
+
+def build_sprites():
+    """Reads PNGs from the sprites folder, makes the background transparent and returns {state: data-url}."""
+    d = sprite_dir()
+    if not d or Image is None:
+        return {}
+    found = {}
+    for f in os.listdir(d):
+        stem, ext = os.path.splitext(f)
+        if ext.lower() not in (".png", ".webp", ".jpg", ".jpeg"):
+            continue
+        key = stem.lower().replace(" ", "_").replace("-", "_")
+        for state, names in SPRITE_NAMES.items():
+            if key in names:
+                found[state] = os.path.join(d, f)
+    cache = os.path.join(BASE, "sprites_cache")
+    os.makedirs(cache, exist_ok=True)
+    out, ims = {}, {}
+    for state, f in found.items():
+        cf = os.path.join(cache, state + ".png")
+        if os.path.isfile(cf) and os.path.getmtime(cf) > os.path.getmtime(f) and state != "thinking":
+            ims[state] = Image.open(cf).convert("RGBA")
+            continue
+        try:
+            im = Image.open(f).convert("RGBA")
+            im.thumbnail((512, 512), Image.LANCZOS)
+            im = _transparent(im)
+            if state == "thinking":
+                full = im
+                im = _head_only(full)
+                try:  # the thought cloud = everything that is not the head
+                    hm = im.split()[3].point(lambda v: 255 if v > 8 else 0)
+                    bub = full.copy()
+                    bub.paste((0, 0, 0, 0), (0, 0), hm)
+                    bb = bub.getbbox()
+                    if bb:
+                        wh = bub.crop((0, 0, bub.width, int(bub.height * 0.34))).convert("RGB").point(lambda v: 255 if v > 245 else 0)
+                        wb = wh.convert("L").point(lambda v: 255 if v > 250 else 0).getbbox()
+                        cx, cy = (((wb[0] + wb[2]) / 2 - bb[0]) / (bb[2] - bb[0]), ((wb[1] + wb[3]) / 2 - bb[1]) / (bb[3] - bb[1])) if wb else (.5, .4)
+                        bub = bub.crop(bb)
+                        bub.thumbnail((256, 256), Image.LANCZOS)
+                        buf = io.BytesIO()
+                        bub.save(buf, "PNG", optimize=True)
+                        ims["_bubble"] = (buf.getvalue(), "%.3f,%.3f" % (cx, cy))
+                except Exception:
+                    pass
+            else:
+                im.save(cf)
+            ims[state] = im
+        except Exception:
+            pass
+    # thinking sprites usually draw a smaller head (room for a bubble): scale it to match idle
+    ref, th = ims.get("idle"), ims.get("thinking")
+    if th is not None and ref is not None:
+        rb, tb = ref.getbbox(), th.getbbox()
+        if rb and tb:
+            s = (rb[2] - rb[0]) / max(1, tb[2] - tb[0])
+            head = th.crop(tb).resize((max(1, int((tb[2] - tb[0]) * s)), max(1, int((tb[3] - tb[1]) * s))), Image.LANCZOS)
+            canvas = Image.new("RGBA", ref.size, (0, 0, 0, 0))
+            canvas.alpha_composite(head, (rb[0], min(rb[3] - head.height, canvas.height - head.height)))
+            ims["thinking"] = canvas
+    bubble = ims.pop("_bubble", None)
+    if bubble:
+        out["bubble"] = "data:image/png;base64," + base64.b64encode(bubble[0]).decode()
+        out["bubble_pos"] = bubble[1]
+    for state, im in ims.items():
+        buf = io.BytesIO()
+        im.save(buf, "PNG", optimize=True)
+        out[state] = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    return out
+
+
 ICON_URL, ICON_ICO = icon_assets()
 MAXED = [False]
+SPRITES = {}
+MOODS = ("smile", "laugh", "smug", "annoyed", "surprised", "sad")
+MOOD_RE = re.compile(r"\[\[\s*mood\s*:\s*(\w+)\s*\]\]", re.I)
 
 
 class Api:
     def boot(self):
         return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG, "icon": ICON_URL}
+
+    def sprites(self):
+        global SPRITES
+        if not SPRITES:
+            try:
+                SPRITES = build_sprites()
+            except Exception:
+                SPRITES = {}
+        return SPRITES
 
     def win_min(self):
         webview.windows[0].minimize()
@@ -513,6 +647,20 @@ input[type=range]{accent-color:var(--a);width:180px}
 .sw input:checked+i::after{transform:translateX(18px)}
 #v-chat,#v-pers,#v-mem{display:flex;flex-direction:column;overflow:hidden}
 #log{flex:1;overflow:auto;padding-right:6px;user-select:text}
+#av{position:absolute;top:2px;right:30px;width:128px;height:128px;z-index:3;display:none;pointer-events:none}
+#av img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 6px 18px rgba(0,0,0,.5));transition:transform .2s}
+#av.talk img{transform:translateY(-2px) scale(1.02)}
+#av .bub{position:absolute;right:112px;top:-4px;width:120px;display:none}
+#av .bub img{width:100%;height:auto;display:block;transform:scaleX(-1)}
+#av .bub .d{position:absolute;display:flex;gap:5px;transform:translate(-50%,-50%)}
+#av .bub .d i{width:8px;height:8px;border-radius:50%;background:#15131f;animation:dot 1.1s infinite ease-in-out}
+#av .bub .d i:nth-child(2){animation-delay:.18s}#av .bub .d i:nth-child(3){animation-delay:.36s}
+@keyframes dot{0%,80%,100%{transform:translateY(0);opacity:.35}40%{transform:translateY(-4px);opacity:1}}
+#av .bub.plain{width:auto;height:auto;padding:8px 12px;border-radius:14px;background:var(--glass);border:1px solid var(--line)}
+#av .bub.plain img{display:none}#av .bub.plain .d{position:static;transform:none}#av .bub.plain .d i{background:var(--mute)}
+#av.think .bub{display:block}
+body.hasav #av{display:block}
+body.hasav #v-chat #log{padding-right:150px}
 .msg{max-width:78%;width:fit-content;padding:10px 14px;border-radius:18px;margin:8px 0;white-space:pre-wrap;user-select:text;animation:in .25s;word-break:break-word}
 @keyframes in{from{opacity:0;transform:translateY(6px)}}
 .msg.user{margin-left:auto;background:linear-gradient(135deg,color-mix(in srgb,var(--a) 45%,transparent),color-mix(in srgb,var(--a2) 35%,transparent));border:1px solid var(--line)}
@@ -557,7 +705,7 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
  <div class="wc"><button id="wmin" title="Minimize">&#8211;</button><button id="wmax" title="Maximize">&#9633;</button><button id="wx" class="x" title="Close">&#10005;</button></div>
 </header>
 <div class="app"><nav class="side" id="nav"></nav><main class="views">
- <section class="view" id="v-chat"><div id="log"></div>
+ <section class="view" id="v-chat"><div id="av"><div class="bub plain"><img id="bubi" alt=""><div class="d"><i></i><i></i><i></i></div></div><img id="avi" alt=""></div><div id="log"></div>
   <div class="bar"><textarea id="in" rows="1" placeholder="Message..."></textarea>
   <button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
  <section class="view" id="v-pers"><h2>Personality</h2>
@@ -600,7 +748,19 @@ const NAV=[['chat','Chat','<path d="M21 12a8 8 0 0 1-11.6 7.1L3 21l1.9-6.2A8 8 0
 ['cus','Customize','<path d="M4 6h8M18 6h2M4 12h2M12 12h8M4 18h10M20 18h0"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'],
 ['set','Settings','<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>']];
 const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['repo','GitHub repo for updates']];
-let CFG={},raw='',botEl=null,busy=false,memCur=null;
+let CFG={},raw='',botEl=null,busy=false,memCur=null,SP={},gotTok=false,lastTok=0,mood='',moodT=0,asleep=false,blinking=false,tf=0,curFace='';
+function setFace(){const im=$('#avi');if(!im||!SP.idle)return;let n='idle';
+ if(busy&&!gotTok)n=SP.thinking?'thinking':'idle';
+ else if(busy||Date.now()-lastTok<350){tf++;n=tf%4<2?'talking':(SP.talking2?'talking2':'idle');if(!SP.talking)n='idle'}
+ else if(asleep&&SP.sleeping)n='sleeping';
+ else if(mood&&SP[mood])n=mood;
+ else if(blinking&&SP.blink)n='blink';
+ if(n!==curFace){curFace=n;im.src=SP[n]||SP.idle}
+ const a=$('#av');a.classList.toggle('talk',n.startsWith('talking'));a.classList.toggle('think',n==='thinking')}
+async function initFace(){try{SP=await A().sprites()}catch(e){SP={}}
+ if(!SP.idle)return;if(SP.bubble){const b=document.querySelector('#av .bub'),[x,y]=(SP.bubble_pos||'.5,.4').split(',');$('#bubi').src=SP.bubble;b.classList.remove('plain');const d=b.querySelector('.d');d.style.left=(100-x*100)+'%';d.style.top=(y*100)+'%'}
+ document.body.classList.add('hasav');setFace();setInterval(setFace,150);
+ (function bl(){setTimeout(()=>{blinking=true;setFace();setTimeout(()=>{blinking=false;setFace()},140);bl()},2500+Math.random()*3500)})()}
 
 function applyUI(){const u=CFG.ui,r=document.documentElement.style;r.setProperty('--a',u.a);r.setProperty('--a2',u.a2);r.setProperty('--blur',u.blur+'px');
  document.body.classList.toggle('noglow',!u.glow);document.body.classList.toggle('compact',u.compact)}
@@ -617,14 +777,14 @@ function show(v){document.querySelectorAll('.view').forEach(e=>e.classList.toggl
 /* chat */
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*SAVE[\s\S]*?\]\]/gi,'').replace(/\[\[\s*SAVE[\s\S]*$/i,'').trim();
+const clean=s=>s.replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').trim();
 function send(){const t=$('#in').value.trim(),m=$('#model').value;if(!t||busy)return;
  if(!m){toast('Pick a model first (is Ollama running?)');return}
- $('#in').value='';$('#in').style.height='auto';add('user',t);botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;A().send(t,m)}
-window.onTok=t=>{raw+=t;botEl.textContent=clean(raw);scroll()};
-window.onDone=p=>{botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved \u2192 '+f));
- if(CFG.ui.stats&&p.tps)add('sys',p.tps.toFixed(1)+' tokens/s');busy=false};
-window.onErr=e=>{botEl.classList.remove('typing');botEl.textContent='\u26A0 '+e;busy=false};
+ $('#in').value='';$('#in').style.height='auto';add('user',t);botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();A().send(t,m)}
+window.onTok=t=>{gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw);scroll()};
+window.onDone=p=>{mood=p.mood||'';if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved \u2192 '+f));
+ if(CFG.ui.stats&&p.tps)add('sys',p.tps.toFixed(1)+' tokens/s');busy=false;setTimeout(setFace,400)};
+window.onErr=e=>{busy=false;setFace();botEl.classList.remove('typing');botEl.textContent='\u26A0 '+e;busy=false};
 
 /* models */
 async function refreshModels(){const n=await A().models(),s=$('#model');s.innerHTML='';
@@ -651,6 +811,7 @@ async function openMem(n){memCur=n;$('#memtxt').value=await A().mem_read(n);$('#
 
 /* monitor */
 async function poll(){const on=$('#v-mon').classList.contains('active'),m=await A().monitor(on);
+ asleep=!m.up||!m.ps.length;
  $('#status').textContent=!m.up?'Ollama offline':m.ps.length?m.ps.map(x=>x.name).join(', ')+' loaded':'model asleep';
  if(!on||!m.pc)return;
  const g=m.gpu,p=m.ps[0],c=(l,v,x='')=>`<div class="stat"><span class="mute">${l}</span><b>${v}</b>${x}</div>`,
@@ -703,7 +864,7 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  $('#mdel').onclick=async()=>{if(memCur&&await ask('Delete',esc(memCur)+'?',{ok:'Delete'})){await A().mem_del(memCur);memCur=null;$('#memtxt').value='';$('#memname').textContent='';refreshMem()}};
  $('#mopen').onclick=()=>A().open_folder();
  $('#wmin').onclick=()=>A().win_min();$('#wmax').onclick=()=>A().win_max();$('#wx').onclick=()=>A().win_close();
- applyUI();show('chat');refreshModels();poll();setInterval(poll,2500)}
+ applyUI();show('chat');initFace();refreshModels();poll();setInterval(poll,2500)}
 window.addEventListener('pywebviewready',init);
 </script></body></html>"""
 
