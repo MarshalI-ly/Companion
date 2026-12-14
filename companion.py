@@ -71,7 +71,7 @@ Personality: (tone, humor, how you talk, how you treat the user)
 Rules: (anything you must always / never do)"""
 
 DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
-            "quiet": False, "talk_every_min": 8, "screen_every_s": 60,
+            "quiet": False, "talk_every_min": 8, "screen_every_s": 30,
             "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
             "approve_input": 1, "approve_close": 1, "approve_python": 1, "play_max_steps": 60, "discord_token": "",
             "repo": DEFAULT_REPO,
@@ -99,6 +99,11 @@ except ValueError:
     _c = {}
 CFG = {**DEFAULTS, **_c}
 CFG["ui"] = {**DEFAULTS["ui"], **(_c.get("ui") or {})}
+if not CFG.get("_s30"):  # one-time: glance every 30 s instead of the old 60
+    CFG["_s30"] = 1
+    if int(CFG.get("screen_every_s") or 60) == 60:
+        CFG["screen_every_s"] = 30
+    write(CFG_FILE, json.dumps(CFG, indent=2))
 if CFG["repo"] in ("MarshalI-ly/local-companion", "Marshall-ly/Companion"):
     CFG["repo"] = DEFAULT_REPO
 if not os.path.exists(os.path.join(MEM_DIR, "core.md")):
@@ -693,7 +698,7 @@ def file_tool(kind, path):
 
 
 # ---------------------------------------------------------------- tools (search, reminders, PC control, scripts, chats)
-TOOL_NAMES = ("SEARCH|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
+TOOL_NAMES = ("SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
               "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD")
 TOOL_RE = re.compile(r"\[\[\s*(" + TOOL_NAMES + r")\s*(?::\s*(.*?))?\s*\]\]", re.I | re.S)
 PY_RE = re.compile(r"\[\[\s*PY\s*\]\]\n?(.*?)\[\[\s*/\s*PY\s*\]\]", re.S | re.I)
@@ -715,15 +720,16 @@ PLAY_SYS = ("\n\n# You are controlling his PC right now\nGoal: %s\nEach turn you
             "[[HOLD: key, seconds]] [[WAIT: seconds]]. When the goal is done, or you are stuck, or something looks unsafe, end "
             "with [[DONE: one line for him]]. Never use any other tags.")
 TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs it and gives you the result so you can answer. "
-             "Never mention the tags. [[SEARCH: query]] web search. [[WEB: url]] read a web page. [[REMIND: 10 | text]] reminder "
+             "Never mention the tags. [[SEARCH: query]] web search. [[WEATHER: place]] weather and forecast. [[WEB: url]] read a web page. [[REMIND: 10 | text]] reminder "
              "(minutes, or 30s, 2h, or a clock time like 17:30; [[REMIND: list]] lists them). [[CLIPGET]] / [[CLIPSET: text]] "
              "clipboard. [[OPEN: app, folder or url]]. [[CLOSE: app]] (he approves). [[MEDIA: playpause|next|prev|volup|voldown|mute]]. "
              "[[TIME]] [[SYSINFO]] (time, CPU, RAM, GPU, the window he is in). [[TWITCH: channel]] reads live chat for 8 s. "
              "[[DISCORD: channel id]] last messages. [[PY]]\ncode\n[[/PY]] runs a Python script (he approves it; never write "
              "malware or hacking tools). PC control, each action needs his approval: [[SCREEN]] look at the screen, [[CLICK: x,y]] "
              "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: ctrl+c]] "
-             "[[HOLD: w, 2]] (key down for seconds), and [[PLAY: goal]] to take over for a few minutes and play a game or do a "
-             "task by watching the screen. Only use tools when they help or he asks.\n")
+             "[[HOLD: w, 2]] (key down for seconds), and [[PLAY: goal]] to take over and play a game or do any task that needs more than one or two actions on his screen "
+             "(it runs by itself after one approval, so use it instead of asking him to say continue). After control actions you "
+             "get a fresh screenshot, so chain several actions in one reply. Only use tools when they help or he asks.\n")
 
 
 def tools_doc():
@@ -737,7 +743,7 @@ def _f12():
         return False
 
 
-def ask_action(title, detail, trust=False):
+def ask_action(title, detail, trust=False, key=""):
     """Approval bubble in the chat (works from the face window too). Returns True if he allowed it."""
     if _f12() or S.get("stop"):
         TRUST[0] = 0
@@ -747,14 +753,20 @@ def ask_action(title, detail, trust=False):
     eid = "a%d" % int(time.time() * 1000)
     ev = threading.Event()
     ASK[eid] = [ev, ""]
-    js("onAsk(%s,%s,%s,%s)" % (json.dumps(eid), json.dumps(title), json.dumps(detail[:1500]), "true" if trust else "false"))
+    js("onAsk(%s,%s,%s,%s,%s)" % (json.dumps(eid), json.dumps(title), json.dumps(detail[:1500]), "true" if trust else "false",
+                                  "true" if key else "false"))
     ev.wait(180)
     m = ASK.pop(eid, [None, ""])[1] or "deny"
     js("onAskDone(%s,%s)" % (json.dumps(eid), json.dumps(m)))
     if m == "trust":
         TRUST[0] = time.time() + 300
         notice("Control allowed for 5 minutes. Type /stop or hold F12 to take it back.")
-    return m in ("once", "trust")
+    if m == "always" and key:
+        CFG[key] = 0
+        TRUST[0] = time.time() + 300
+        write(CFG_FILE, json.dumps(CFG, indent=2))
+        notice("Always allowed. You can turn the question back on in Settings.")
+    return m in ("once", "trust", "always")
 
 
 def ctl_ok(desc):
@@ -763,13 +775,13 @@ def ctl_ok(desc):
         return False
     if not int(CFG.get("approve_input", 1)):
         return True
-    return ask_action("She wants to control your PC", desc, trust=True)
+    return ask_action("She wants to control your PC", desc, trust=True, key="approve_input")
 
 
 # --- web
 def _http_text(url, data=None, timeout=15, limit=400000):
-    req = urllib.request.Request(url, data, {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Marceline",
-                                             "Accept-Language": "en"})
+    req = urllib.request.Request(url, data, {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                                             "Accept-Language": "en-US,en;q=0.9", "Accept": "text/html,application/json,*/*"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read(limit).decode(r.headers.get_content_charset() or "utf-8", "replace")
 
@@ -780,18 +792,99 @@ def _strip_html(h):
     return re.sub(r"\s+", " ", _html.unescape(h)).strip()
 
 
-def tool_search(q):
+def _unbing(u):
+    m = re.search(r"[?&]u=a1([A-Za-z0-9_\-]+)", u)
+    if m:
+        try:
+            return base64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)).decode("utf-8", "replace")
+        except Exception:
+            pass
+    return u
+
+
+def _s_ddg(q):
     h = _http_text("https://html.duckduckgo.com/html/", urllib.parse.urlencode({"q": q}).encode())
     out = []
     for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>(.*?)(?=class="result__a"|$)', h, re.S):
         url, title, rest = m.groups()
         u = re.search(r"uddg=([^&]+)", url)
-        url = urllib.parse.unquote(u.group(1)) if u else url
         sn = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', rest, re.S)
-        out.append("%d. %s\n   %s\n   %s" % (len(out) + 1, _strip_html(title), url, _strip_html(sn.group(1))[:240] if sn else ""))
-        if len(out) >= 5:
-            break
-    return "\n".join(out) or "No results (the search site may have blocked the request)."
+        out.append((title, urllib.parse.unquote(u.group(1)) if u else url, sn.group(1) if sn else ""))
+    return out
+
+
+def _s_lite(q):
+    h = _http_text("https://lite.duckduckgo.com/lite/", urllib.parse.urlencode({"q": q}).encode())
+    links = re.findall(r"<a[^>]*href=[\"']([^\"']+)[\"'][^>]*class=[\"']result-link[\"'][^>]*>(.*?)</a>", h, re.S) or \
+        [(u, t) for t, u in re.findall(r"class=[\"']result-link[\"'][^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", h, re.S)]
+    sn = re.findall(r"class=[\"']result-snippet[\"'][^>]*>(.*?)</td>", h, re.S)
+    return [(t, (urllib.parse.unquote(re.search(r"uddg=([^&]+)", u).group(1)) if "uddg=" in u else u), sn[i] if i < len(sn) else "")
+            for i, (u, t) in enumerate(links)]
+
+
+def _s_bing(q):
+    h = _http_text("https://www.bing.com/search?" + urllib.parse.urlencode({"q": q, "setlang": "en"}))
+    out = []
+    for blk in re.findall(r'<li class="b_algo"[^>]*>(.*?)</li>', h, re.S):
+        m = re.search(r'<h2[^>]*><a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', blk, re.S)
+        if m:
+            sn = re.search(r"<p[^>]*>(.*?)</p>", blk, re.S)
+            out.append((m.group(2), _unbing(_html.unescape(m.group(1))), sn.group(1) if sn else ""))
+    return out
+
+
+def _s_mojeek(q):
+    h = _http_text("https://www.mojeek.com/search?" + urllib.parse.urlencode({"q": q}))
+    out = []
+    for blk in re.findall(r"<li[^>]*>(.*?)</li>", h, re.S):
+        m = re.search(r'<a[^>]*class="title"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', blk, re.S) or \
+            re.search(r'<a[^>]*href="([^"]+)"[^>]*class="title"[^>]*>(.*?)</a>', blk, re.S)
+        if m:
+            sn = re.search(r'<p class="s"[^>]*>(.*?)</p>', blk, re.S)
+            out.append((m.group(2), m.group(1), sn.group(1) if sn else ""))
+    return out
+
+
+def tool_search(q):
+    errs = []
+    for name, fn in (("duckduckgo", _s_ddg), ("duckduckgo-lite", _s_lite), ("bing", _s_bing), ("mojeek", _s_mojeek)):
+        try:
+            rows = [r for r in fn(q) if r[1].startswith("http")][:5]
+            if rows:
+                return "\n".join("%d. %s\n   %s\n   %s" % (i + 1, _strip_html(t), u, _strip_html(sn)[:240])
+                                 for i, (t, u, sn) in enumerate(rows))
+            errs.append(name + ": no results")
+        except Exception as e:
+            errs.append("%s: %s" % (name, e))
+    return "Failed: search didn't work (" + "; ".join(errs) + ")"
+
+
+WMO = {0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast", 45: "fog", 48: "fog", 51: "light drizzle", 53: "drizzle",
+       55: "heavy drizzle", 61: "light rain", 63: "rain", 65: "heavy rain", 71: "light snow", 73: "snow", 75: "heavy snow",
+       80: "rain showers", 81: "rain showers", 82: "violent showers", 95: "thunderstorm", 96: "thunderstorm and hail",
+       99: "thunderstorm and hail"}
+
+
+def tool_weather(place):
+    if not place.strip():
+        return "Tell me which place."
+    g = json.loads(_http_text("https://geocoding-api.open-meteo.com/v1/search?" +
+                              urllib.parse.urlencode({"name": place.strip(), "count": 1})))
+    r = (g.get("results") or [None])[0]
+    if not r:
+        return "Couldn't find that place."
+    f = json.loads(_http_text("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode({
+        "latitude": r["latitude"], "longitude": r["longitude"], "timezone": "auto", "forecast_days": 3,
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"})))
+    c, d = f["current"], f["daily"]
+    out = ["%s, %s now: %.0f C (feels like %.0f), %s, humidity %d%%, wind %.0f km/h" % (
+        r["name"], r.get("country", ""), c["temperature_2m"], c["apparent_temperature"], WMO.get(c["weather_code"], "?"),
+        c["relative_humidity_2m"], c["wind_speed_10m"])]
+    for i, day in enumerate(d["time"]):
+        out.append("%s: %.0f to %.0f C, %s, rain chance %s%%" % (day, d["temperature_2m_min"][i], d["temperature_2m_max"][i],
+                   WMO.get(d["weather_code"][i], "?"), d["precipitation_probability_max"][i]))
+    return "\n".join(out)
 
 
 def tool_web(url):
@@ -917,7 +1010,7 @@ def tool_close(name):
         return "Can't close that."
     if n not in _running_names():
         return "%s isn't running." % name
-    if int(CFG.get("approve_close", 1)) and not ask_action("She wants to close " + name, "Unsaved work in it can be lost."):
+    if int(CFG.get("approve_close", 1)) and not ask_action("She wants to close " + name, "Unsaved work in it can be lost.", key="approve_close"):
         return "He said no."
     subprocess.run(["taskkill", "/im", n + ".exe"], capture_output=True, creationflags=NOWIN)
     return "Asked %s to close." % name
@@ -1142,7 +1235,7 @@ def tool_py(code):
     exe = _pyexe()
     if not exe:
         return "No Python is installed on this PC, so scripts can't run (he can install it from python.org)."
-    if int(CFG.get("approve_python", 1)) and not ask_action("She wants to run a Python script", code[:1200]):
+    if int(CFG.get("approve_python", 1)) and not ask_action("She wants to run a Python script", code[:1200], key="approve_python"):
         return "He said no."
     d = os.path.join(DATA, "sandbox")
     os.makedirs(d, exist_ok=True)
@@ -1207,7 +1300,7 @@ def tool_play(goal):
         return "Already playing."
     if int(CFG.get("approve_input", 1)) and not ask_action(
             "She wants to take over and play / do a task", "Goal: %s\nShe looks at the screen and clicks/types for up to 5 minutes. "
-            "Stop her anytime: type /stop or hold F12." % goal):
+            "Stop her anytime: type /stop or hold F12." % goal, key="approve_input"):
         return "He said no."
     TRUST[0] = time.time() + 300
     S["playing"], S["stop"] = True, False
@@ -1264,6 +1357,8 @@ def tool_exec(name, arg):
     try:
         if n == "SEARCH":
             return tool_search(a)
+        if n == "WEATHER":
+            return tool_weather(a)
         if n == "WEB":
             return tool_web(a)
         if n == "REMIND":
@@ -1313,7 +1408,8 @@ def worker(model, user_text, imgs=None, auto=False):
         elif imgs and hist:
             hist = hist[:-1] + [dict(hist[-1], images=imgs)]
         sysmsg = build_system("" if auto else user_text)
-        for step in range(4):
+        lim = 3
+        for step in range(13):
             msgs = [{"role": "system", "content": sysmsg}] + hist
             body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
                     "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
@@ -1335,12 +1431,12 @@ def worker(model, user_text, imgs=None, auto=False):
                         S["tps"] = j["eval_count"] / (j["eval_duration"] / 1e9)
             if buf and not auto:
                 js("onTok(%s)" % json.dumps(buf))
-            blocks = BLOCK_RE.findall(full) if step < 3 else []
-            pers = PERSONA_RE.findall(full) if step < 3 else []
-            pys = PY_RE.findall(full) if step < 3 else []
+            blocks = BLOCK_RE.findall(full) if step < lim else []
+            pers = PERSONA_RE.findall(full) if step < lim else []
+            pys = PY_RE.findall(full) if step < lim else []
             scan = PY_RE.sub("", PERSONA_RE.sub("", BLOCK_RE.sub("", full)))
-            calls = FILE_RE.findall(scan) if step < 3 else []
-            tcalls = TOOL_RE.findall(scan) if step < 3 else []
+            calls = FILE_RE.findall(scan) if step < lim else []
+            tcalls = TOOL_RE.findall(scan) if step < lim else []
             if not (calls or blocks or pers or pys or tcalls):
                 break
             res = []
@@ -1351,9 +1447,21 @@ def worker(model, user_text, imgs=None, auto=False):
                 res.append(kind.upper() + " " + path.strip() + ": " + apply_edit(kind, path, content))
             for text in pers[:1]:
                 res.append("PERSONA: " + apply_persona(text))
-            for name, arg in tcalls[:3]:
+            for name, arg in tcalls[:6]:
                 js("onSys(%s)" % json.dumps("She used: " + name.upper() + ((" " + arg.strip()[:60]) if arg and arg.strip() else "")))
-                res.append(name.upper() + ":\n" + tool_exec(name, arg))
+                r = tool_exec(name, arg)
+                if r.startswith(("Failed", "No results")):
+                    js("onSys(%s)" % json.dumps(r[:200]))
+                res.append(name.upper() + ":\n" + r)
+            if any(n.upper() in CONTROL | {"SCREEN", "WAIT"} for n, _ in tcalls[:6]):
+                lim = 12
+                if any(n.upper() in CONTROL for n, _ in tcalls[:6]) and (time.time() < TRUST[0] or not int(CFG.get("approve_input", 1))):
+                    try:
+                        time.sleep(0.6)
+                        TOOL_IMGS.append(shot_b64())
+                        res.append("(fresh screenshot after your actions attached, %dx%d)" % (SHOT["iw"], SHOT["ih"]))
+                    except Exception:
+                        pass
             for code in pys[:1]:
                 js("onSys(%s)" % json.dumps("She wants to run a Python script"))
                 res.append("PY:\n" + tool_py(code))
@@ -1361,7 +1469,7 @@ def worker(model, user_text, imgs=None, auto=False):
             del TOOL_IMGS[:]
             hist = hist + [{"role": "assistant", "content": full},
                            {"role": "user", "content": "[Automatic, not from him: results of your actions]\n"
-                            + "\n\n".join(res) + "\n[Now answer him using these results. Do not mention the tags.]",
+                            + "\n\n".join(res) + "\n[Now continue: write more tags if you still need actions, otherwise answer him. Do not mention the tags.]",
                             **({"images": timgs} if timgs else {})}]
     except Exception as e:
         S["busy"] = False
@@ -1768,7 +1876,7 @@ ICON_URL, ICON_ICO = icon_assets()
 MAXED = [False]
 SPRITES = {}
 MOODS = ("smile", "laugh", "smug", "annoyed", "surprised", "sad")
-MOOD_RE = re.compile(r"\[\[\s*mood\s*:\s*(\w+)\s*\]\]", re.I)
+MOOD_RE = re.compile(r"\[\[\s*(?:mood\s*:\s*)?(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]", re.I)
 
 
 def _pop_notices():
@@ -1918,7 +2026,7 @@ class Api:
     def act_answer(self, eid, mode):
         w = ASK.get(eid)
         if w:
-            w[1] = mode if mode in ("once", "trust", "deny") else "deny"
+            w[1] = mode if mode in ("once", "trust", "always", "deny") else "deny"
             w[0].set()
         return True
 
@@ -2144,10 +2252,10 @@ function emoKey(e){const b=$('#emo');if(!b||b.style.display!=='block')return fal
 document.addEventListener('focusout',e=>{if(e.target&&e.target.id==='in')setTimeout(emoHide,150)});
 const askEls={};
 const escA=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-window.onAsk=(id,title,detail,trust)=>{const d=document.createElement('div');d.className='msg bot';
- d.innerHTML='<b>'+escA(title)+'</b><div style="margin:6px 0;font-size:12px;opacity:.8;white-space:pre-wrap;max-height:150px;overflow:auto">'+escA(detail)+'</div><div class="ar" style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn pri" data-m="once">Allow</button>'+(trust?'<button class="btn" data-m="trust">Allow 5 min</button>':'')+'<button class="btn" data-m="deny">Deny</button></div>';
+window.onAsk=(id,title,detail,trust,always)=>{const d=document.createElement('div');d.className='msg bot';
+ d.innerHTML='<b>'+escA(title)+'</b><div style="margin:6px 0;font-size:12px;opacity:.8;white-space:pre-wrap;max-height:150px;overflow:auto">'+escA(detail)+'</div><div class="ar" style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn pri" data-m="once">Allow</button>'+(trust?'<button class="btn" data-m="trust">Allow 5 min</button>':'')+(always?'<button class="btn" data-m="always">Always allow</button>':'')+'<button class="btn" data-m="deny">Deny</button></div>';
  d.querySelectorAll('button').forEach(b=>b.onclick=()=>A().act_answer(id,b.dataset.m));askEls[id]=d;$('#log').appendChild(d);scroll();if(typeof openPanel==='function')openPanel()};
-window.onAskDone=(id,m)=>{const d=askEls[id];if(d){const a=d.querySelector('.ar');if(a)a.textContent=m==='deny'?'Denied':'Allowed'+(m==='trust'?' for 5 min':'');delete askEls[id]}};
+window.onAskDone=(id,m)=>{const d=askEls[id];if(d){const a=d.querySelector('.ar');if(a)a.textContent=m==='deny'?'Denied':m==='always'?'Always allowed':'Allowed'+(m==='trust'?' for 5 min':'');delete askEls[id]}};
 """
 
 HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
@@ -2335,7 +2443,7 @@ const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;
  if(k==='bot'&&SP.idle){const r=document.createElement('div');r.className='brow';const i=document.createElement('img');i.className='mav';i.src=SP.idle;r.append(i,d);$('#log').appendChild(r)}
  else $('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[[^\]]*$/,'').trim();
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||busy)return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
@@ -2496,7 +2604,7 @@ let CFG={ui:{}},raw='',botEl=null,busy=false,opened=false,idleT=0;
 //SHARED//
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[[^\]]*$/,'').trim();
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
 function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
 async function openPanel(){if(opened)return;opened=true;$('#av').classList.remove('unread');await A().mini_open(true);requestAnimationFrame(()=>document.body.classList.add('open'));setTimeout(scroll,60);armClose()}
 function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
