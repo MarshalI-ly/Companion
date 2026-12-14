@@ -21,16 +21,17 @@ NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 FROZEN = getattr(sys, "frozen", False)
 BASE = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
-# All of her data (memory, personas, settings, sprites, icon) lives in one folder: Documents\\Companion
-DATA = os.path.join(os.path.expanduser("~"), "Documents", "Companion")
+# All of her data (memory, personas, settings, sprites, icon) lives next to Companion.exe,
+# so put the exe in its own folder (e.g. a folder called Companion).
+DATA = BASE
 os.makedirs(os.path.join(DATA, "sprites"), exist_ok=True)
 
 
 def _migrate():
     """First start after the update: copy what used to sit next to the exe into DATA."""
     import shutil
-    olds = [BASE, os.path.join(BASE, "private"), os.path.join(BASE, "Companion", "private"),
-            os.path.join(BASE, "..", "private")]
+    olds = [os.path.join(os.path.expanduser("~"), "Documents", "Companion"), os.path.join(BASE, "private"),
+            os.path.join(BASE, "Companion", "private"), os.path.join(BASE, "..", "private")]
     for d in olds:
         for n in ("memory", "tools", "sprites"):
             src, dst = os.path.join(d, n), os.path.join(DATA, n)
