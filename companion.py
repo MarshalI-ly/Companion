@@ -4,6 +4,11 @@ import urllib.error, urllib.request, webbrowser
 from datetime import datetime, timedelta
 import base64, io, shutil, atexit, difflib
 import random
+import queue, wave
+try:
+    import winsound
+except ImportError:
+    winsound = None
 import socket, urllib.parse
 import html as _html
 os.environ["WEBVIEW2_DEFAULT_BACKGROUND_COLOR"] = "00000000"  # transparent webview (mini window)
@@ -71,7 +76,7 @@ Personality: (tone, humor, how you talk, how you treat the user)
 Rules: (anything you must always / never do)"""
 
 DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
-            "quiet": False, "talk_every_min": 8, "screen_every_s": 30,
+            "quiet": False, "voice_on": True, "voice": "af_aoede", "voice_speed": 1.0, "talk_every_min": 8, "screen_every_s": 30,
             "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
             "approve_input": 1, "approve_close": 1, "approve_python": 1, "play_max_steps": 60, "discord_token": "",
             "repo": DEFAULT_REPO,
@@ -749,8 +754,93 @@ def _f12():
 STOP_RE = re.compile(r"/?(stop|halt|abort|cancel)( it| now| that| her| please| pls)?[.! ]*", re.I)
 
 
+# ---- voice (Kokoro, runs on the CPU) ----
+VOICES = {"af_aoede": "Aoede", "af_nicole": "Nicole"}
+VOICE_DIR = os.path.join(DATA, "voice")
+VOICE_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
+VOICE_FILES = ("kokoro-v1.0.onnx", "voices-v1.0.bin")
+TTS = {"q": queue.Queue(), "engine": None, "gen": 0, "talking": False}
+
+
+def speakable(text):
+    """Strip what should not be read aloud: code, links, tags, emoji, markdown marks."""
+    text = re.sub(r"```.*?(```|$)", " ", text, flags=re.S)
+    text = re.sub(r"\[\[.*?\]\]", " ", text, flags=re.S)
+    text = re.sub(r"https?://\S+", " link ", text)
+    text = re.sub(r"(?<!\*)\*[^*\n]+\*(?!\*)|:[a-z0-9_+]+:", " ", text)
+    text = re.sub(r"[*_`#>|~]|[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def hush():
+    TTS["gen"] += 1
+    if winsound:
+        winsound.PlaySound(None, 0)
+
+
+def speak(text, force=False):
+    if force or CFG.get("voice_on"):
+        hush()
+        TTS["q"].put((TTS["gen"], text))
+
+
+def voice_engine():
+    if TTS["engine"]:
+        return TTS["engine"]
+    os.makedirs(VOICE_DIR, exist_ok=True)
+    paths = [os.path.join(VOICE_DIR, n) for n in VOICE_FILES]
+    for name, path in zip(VOICE_FILES, paths):
+        if not os.path.exists(path):
+            js("onSys(%s)" % json.dumps("Downloading voice file %s (one time only)..." % name))
+            urllib.request.urlretrieve(VOICE_URL + name, path + ".part")
+            os.replace(path + ".part", path)
+    from kokoro_onnx import Kokoro
+    TTS["engine"] = Kokoro(*paths)
+    js("onSys('Voice ready.')")
+    return TTS["engine"]
+
+
+def tts_loop():
+    wav = os.path.join(VOICE_DIR, "say.wav")
+
+    def wait(until, gen):
+        while gen == TTS["gen"] and time.time() < until:
+            time.sleep(0.05)
+
+    while True:
+        gen, text = TTS["q"].get()
+        if gen != TTS["gen"]:
+            continue
+        TTS["talking"] = True
+        try:
+            engine, end = voice_engine(), 0
+            for part in re.split(r"(?<=[.!?\u2026])\s+", speakable(text)):
+                if gen != TTS["gen"]:
+                    break
+                if not re.search(r"\w", part):
+                    continue
+                voice = CFG.get("voice") if CFG.get("voice") in VOICES else "af_aoede"
+                speed = min(1.6, max(0.6, float(CFG.get("voice_speed") or 1)))
+                audio, rate = engine.create(part, voice=voice, speed=speed, lang="en-us")
+                wait(end, gen)  # the next line is made while the last one plays
+                if gen != TTS["gen"] or not winsound:
+                    break
+                with wave.open(wav, "wb") as f:
+                    f.setnchannels(1)
+                    f.setsampwidth(2)
+                    f.setframerate(rate)
+                    f.writeframes((audio.clip(-1, 1) * 32767).astype("<i2").tobytes())
+                winsound.PlaySound(wav, winsound.SND_FILENAME | winsound.SND_ASYNC)
+                end = time.time() + len(audio) / rate
+            wait(end, gen)
+        except Exception as e:
+            js("onSys(%s)" % json.dumps("Voice failed: %s" % e))
+        TTS["talking"] = False
+
+
 def stop_all():
     """Hard stop: she lets go of mouse and keyboard, pending questions are denied, tool chains and play mode end."""
+    hush()
     S["stop"] = True
     TRUST[0] = 0
     for w in list(ASK.values()):
@@ -1694,6 +1784,8 @@ def tool_exec(name, arg):
 
 
 def worker(model, user_text, imgs=None, auto=False):
+    if not auto:
+        hush()
     full, buf, t0 = "", "", time.time()
     try:
         hist = S["msgs"][-int(CFG["history_msgs"]):]
@@ -1796,6 +1888,7 @@ def worker(model, user_text, imgs=None, auto=False):
     S["msgs"].append({"role": "assistant", "content": clean})
     S["last"], S["busy"] = time.time(), False
     js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"], "mood": mood}))
+    speak(clean)
 
 
 UNLOAD_IGNORE = {"explorer", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "vlc", "mpv", "mpc-hc64", "wmplayer",
@@ -1922,13 +2015,13 @@ def auto_loop():
     """She talks on her own (quiet mode off) and looks at the screen while sharing is on."""
     last_screen, next_talk = time.time(), time.time() + 60
     while True:
-        time.sleep(3)
+        time.sleep(1)
         try:
-            if S["busy"] or S.get("playing") or CFG.get("quiet"):
+            if S["busy"] or S.get("playing") or CFG.get("quiet") or TTS["talking"]:
                 continue
             now = time.time()
             every = float(CFG.get("talk_every_min") or 0)
-            if S["screen"] and now - last_screen >= max(20.0, float(CFG.get("screen_every_s") or 60)):
+            if S["screen"] and now - last_screen >= max(5.0, float(CFG.get("screen_every_s") or 60)):
                 last_screen = now
                 m = loaded_model()
                 img = grab_screen() if m else None
@@ -2224,6 +2317,8 @@ class Api:
 
     def save_cfg(self, patch):
         ui = patch.pop("ui", None)
+        if "voice_on" in patch and not patch["voice_on"]:
+            hush()
         CFG.update(patch)
         if ui:
             CFG["ui"].update(ui)
@@ -2235,6 +2330,10 @@ class Api:
             return [m["name"] for m in http_json(OLLAMA + "/api/tags", timeout=4).get("models", [])]
         except Exception:
             return []
+
+    def test_voice(self):
+        speak("Hey Marshall, it's Marceline. Can you hear me?", force=True)
+        return True
 
     def stop_all(self):
         stop_all()
@@ -2714,6 +2813,11 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
  <section class="view" id="v-set"><h2>Settings</h2>
   <div class="panel"><h3>Model</h3><div id="fields"></div>
    <div class="row"><span></span><button class="btn pri" id="ssave">Save settings</button></div></div>
+  <div class="panel"><h3>Voice</h3>
+   <div class="row"><span>Speak replies</span><label class="sw"><input type="checkbox" id="v_on"><i></i></label></div>
+   <div class="row"><span>Voice</span><select class="in" id="v_name"><option value="af_aoede">Aoede</option><option value="af_nicole">Nicole</option></select></div>
+   <div class="row"><span>Speed</span><input type="range" id="v_speed" min="0.6" max="1.6" step="0.1"></div>
+   <div class="row"><span></span><button class="btn" id="v_test">Test voice</button></div></div>
   <div class="panel"><h3>About</h3><div class="row"><span id="aboutv"></span>
    <button class="btn" id="bupd2">Check for updates</button></div></div></section>
 </main></div>
@@ -2824,6 +2928,10 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  $('#ca').oninput=e=>{CFG.ui.a=e.target.value;saveUI()};$('#cb').oninput=e=>{CFG.ui.a2=e.target.value;saveUI()};
  $('#blur').oninput=e=>{CFG.ui.blur=+e.target.value;saveUI()};
  ['glow','compact','stats'].forEach(k=>{const e=$('#t_'+k);e.checked=CFG.ui[k];e.onchange=()=>{CFG.ui[k]=e.checked;saveUI()}});
+ const vset=(k,v)=>{CFG[k]=v;A().save_cfg({[k]:v})};
+ $('#v_on').checked=!!CFG.voice_on;$('#v_name').value=CFG.voice;$('#v_speed').value=CFG.voice_speed;
+ $('#v_on').onchange=e=>vset('voice_on',e.target.checked);$('#v_name').onchange=e=>{vset('voice',e.target.value);A().test_voice()};
+ $('#v_speed').onchange=e=>vset('voice_speed',+e.target.value);$('#v_test').onclick=()=>A().test_voice();
  FIELDS.forEach(([k,l])=>{const r=document.createElement('div');r.className='row';r.innerHTML=`<span>${l}</span><input class="in" id="s_${k}" style="width:${STR.includes(k)?260:110}px">`;$('#fields').appendChild(r);$('#s_'+k).value=CFG[k]});
  $('#ssave').onclick=()=>{const p={};FIELDS.forEach(([k])=>{const v=$('#s_'+k).value.trim();p[k]=STR.includes(k)?v:Number(v)});
   if(FIELDS.some(([k])=>!STR.includes(k)&&isNaN(p[k]))){toast('Numbers only in the numeric fields');return}Object.assign(CFG,p);A().save_cfg(p);toast('Settings saved')};
@@ -3095,5 +3203,6 @@ if __name__ == "__main__":
     threading.Thread(target=smart_loop, daemon=True).start()
     threading.Thread(target=reminder_loop, daemon=True).start()
     threading.Thread(target=hotkey_loop, daemon=True).start()
+    threading.Thread(target=tts_loop, daemon=True).start()
     threading.Thread(target=mini_top_loop, daemon=True).start()
     webview.start(style_titlebar)
