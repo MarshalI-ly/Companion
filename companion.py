@@ -870,7 +870,7 @@ def mic_start():
         try:
             import sounddevice as sd
             hush()  # she shuts up while he talks
-            MIC["frames"] = []
+            MIC["frames"], MIC["cancel"] = [], False
             MIC["stream"] = sd.InputStream(samplerate=16000, channels=1, dtype="float32", device=mic_index(),
                                            callback=lambda data, *_: MIC["frames"].append(data.copy()))
             MIC["stream"].start()
@@ -878,6 +878,20 @@ def mic_start():
             mic_state("rec")
         except Exception as e:
             js("onSys(%s)" % json.dumps("Mic failed: %s" % e))
+
+
+def mic_cancel():
+    """Throw away what he is saying (or said)."""
+    with MIC_LOCK:
+        MIC["cancel"] = True
+        if MIC["on"]:
+            MIC["on"], MIC["frames"] = False, []
+            try:
+                MIC["stream"].stop()
+                MIC["stream"].close()
+            except Exception:
+                pass
+    mic_state("")
 
 
 def mic_stop():
@@ -917,9 +931,13 @@ def mic_finish():
         if float(np.sqrt(np.mean(audio ** 2))) < 0.003:
             js("onSys('I heard only silence. Check which mic is picked in Settings.')")
             return
+        if MIC.get("cancel"):
+            return
         mic_state("think")
         parts, _ = stt_model().transcribe(audio, language="en", beam_size=3, condition_on_previous_text=False)
         text = " ".join(p.text.strip() for p in parts if p.no_speech_prob < 0.6).strip()
+        if MIC.get("cancel"):
+            return
         if not text:
             js("onSys('Did not catch that.')")
             return
@@ -927,6 +945,8 @@ def mic_finish():
             if not S["busy"] or STOP_RE.fullmatch(text):
                 break
             time.sleep(0.2)
+        if MIC.get("cancel"):
+            return
         if not Api().send(text):
             js("var i=document.querySelector('#in');if(i)i.value=%s" % json.dumps(text))
     except Exception as e:
@@ -2475,6 +2495,10 @@ class Api:
         threading.Thread(target=mic_stop if MIC["on"] else mic_start, daemon=True).start()
         return True
 
+    def mic_cancel(self):
+        mic_cancel()
+        return True
+
     def mics(self):
         try:
             return mic_list()
@@ -2785,7 +2809,20 @@ async function initFace(){try{SP=await A().sprites()}catch(e){SP={}}
  (function bl(){setTimeout(()=>{blinking=true;setFace();setTimeout(()=>{blinking=false;setFace()},140);bl()},2500+Math.random()*3500)})()}
 window.faceFail=m=>{if(window.add)add('sys',m)};"""
 
-SHARED_JS = r"""let pending=[],scr=false;
+SHARED_JS = r"""let micT=0,micSec=0;
+window.onMic=state=>{
+ $('#bmic').innerHTML=state==='rec'?'&#128308;':state==='think'?'&#8987;':'&#127908;';
+ clearInterval(micT);let m=$('#micbar');if(m)m.remove();if(!state)return;
+ m=document.createElement('div');m.id='micbar';m.style.cssText='display:flex;align-items:center;gap:8px;padding:6px 12px;font-size:12.5px';
+ const t=document.createElement('span');t.style.flex='1';m.appendChild(t);
+ const btn=(label,cls,fn)=>{const b=document.createElement('button');b.className=cls;b.innerHTML=label;b.onclick=fn;m.appendChild(b)};
+ btn('&#10005; Cancel','btn',()=>A().mic_cancel());
+ if(state==='rec'){btn('&#10003; Send','btn pri',()=>A().mic_toggle());micSec=0;
+  const tick=()=>{t.textContent='\u25CF Listening '+Math.floor(micSec/60)+':'+String(micSec%60).padStart(2,'0');micSec++};tick();micT=setInterval(tick,1000)}
+ else t.textContent='Turning it into text...';
+ const bar=$('.bar');bar.parentNode.insertBefore(m,bar)};
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#micbar')){e.preventDefault();A().mic_cancel()}});
+let pending=[],scr=false;
 function renderPend(){const p=$('#pend');p.innerHTML='';pending.forEach((u,i)=>{const d=document.createElement('div');d.className='pi';d.innerHTML='<img src="'+u+'"><b>x</b>';d.querySelector('b').onclick=()=>{pending.splice(i,1);renderPend()};p.appendChild(d)})}
 function addFiles(fs){[...fs].filter(f=>f.type.startsWith('image/')).slice(0,4).forEach(f=>{const r=new FileReader();r.onload=()=>{if(pending.length<4){pending.push(r.result);renderPend()}};r.readAsDataURL(f)})}
 function updFlags(){$('#bscr').classList.toggle('on',scr);$('#bquiet').classList.toggle('on',!!CFG.quiet)}
@@ -3022,7 +3059,6 @@ function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.t
 const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
-window.onMic=s=>{$('#bmic').innerHTML=s==='rec'?'&#128308;':s==='think'?'&#8987;':'&#127908;'};
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=()=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace()};
 window.onSys=t=>add('sys',t);
@@ -3160,12 +3196,13 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
 #pend:not(:empty){padding:6px 12px}
 #pend .pi{position:relative}#pend img{height:44px;border-radius:8px;display:block}
 #pend b{position:absolute;top:-6px;right:-6px;cursor:pointer;background:#e5484d;border-radius:50%;width:16px;height:16px;text-align:center;font-size:10px;line-height:16px}
-.bar{position:relative;display:flex;gap:6px;align-items:flex-end;padding:8px 10px 12px}
+.bar{position:relative;display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 10px 12px}
 #emo{display:none;position:absolute;left:8px;bottom:calc(100% + 6px);min-width:200px;max-width:92%;padding:6px;border-radius:14px;background:rgba(16,14,28,.97);border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.5);z-index:20}
 #emo .eo{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:9px;font-size:13px;cursor:pointer;white-space:nowrap}
 #emo .eo span{font-size:18px}
 #emo .eo.on{background:color-mix(in srgb,var(--a) 30%,transparent)}
-.bar textarea{flex:1;resize:none;max-height:90px;border:1px solid var(--line);background:var(--glass);border-radius:14px;padding:7px 11px;outline:none;user-select:text}
+#bsend{margin-left:auto}
+.bar textarea{order:-1;flex:1 0 100%;resize:none;max-height:90px;border:1px solid var(--line);background:var(--glass);border-radius:14px;padding:7px 11px;outline:none;user-select:text}
 .btn{border:1px solid var(--line);background:var(--glass);border-radius:999px;height:32px;padding:0 10px;cursor:pointer;white-space:nowrap}
 .btn:hover{border-color:var(--a)}
 .btn.on{background:linear-gradient(135deg,var(--a),var(--a2));border:0;color:#0b0b14}
@@ -3188,17 +3225,16 @@ let CFG={ui:{}},raw='',botEl=null,busy=false,opened=false,idleT=0;
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
 const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
-function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
+function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if($('#micbar'))return armClose();if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
 async function openPanel(){if(opened)return;opened=true;$('#av').classList.remove('unread');await A().mini_open(true);requestAnimationFrame(()=>document.body.classList.add('open'));setTimeout(scroll,60);armClose()}
 function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,'',im);armClose()}
-window.onMic=s=>{$('#bmic').innerHTML=s==='rec'?'&#128308;':s==='think'?'&#8987;':'&#127908;'};
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=auto=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();if(auto===true)openPanel()};
 window.onSys=t=>add('sys',t);
 window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw);scroll()};
-window.onDone=p=>{mood=p.mood||'';if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};if(botEl){botEl.classList.remove('typing');botEl.textContent=p.text}
+window.onDone=p=>{mood=p.mood||'';if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};if(botEl){botEl.classList.remove('typing');botEl.textContent=p.text;if(!p.text)botEl.remove()}
  busy=false;setTimeout(setFace,400);if(!opened)$('#av').classList.add('unread');armClose()};
 window.onErr=e=>{busy=false;setFace();if(!botEl)return;botEl.classList.remove('typing');botEl.textContent='⚠ '+e};
 let shT=0,shSig='';
