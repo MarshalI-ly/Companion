@@ -76,7 +76,7 @@ Personality: (tone, humor, how you talk, how you treat the user)
 Rules: (anything you must always / never do)"""
 
 DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
-            "quiet": False, "voice_on": True, "voice": "af_aoede", "voice_speed": 1.0, "talk_every_min": 8, "screen_every_s": 30,
+            "quiet": False, "voice_on": True, "voice": "af_aoede", "voice_speed": 1.0, "mic_device": "", "mic_key": "rctrl", "talk_every_min": 8, "screen_every_s": 30,
             "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
             "approve_input": 1, "approve_close": 1, "approve_python": 1, "play_max_steps": 60, "discord_token": "",
             "repo": DEFAULT_REPO,
@@ -838,6 +838,123 @@ def tts_loop():
         TTS["talking"] = False
 
 
+# ---- microphone: push to talk, speech to text on the CPU (faster-whisper) ----
+MIC = {"on": False, "busy": False, "stream": None, "frames": [], "model": None, "since": 0.0}
+MIC_LOCK = threading.Lock()
+MIC_KEYS = {"rctrl": 0xA3, "f9": 0x78, "f10": 0x79}
+
+
+def mic_list():
+    import sounddevice as sd
+    api = sd.default.hostapi
+    return [d["name"] for d in sd.query_devices() if d["max_input_channels"] > 0 and d["hostapi"] == api]
+
+
+def mic_index():
+    import sounddevice as sd
+    want = CFG.get("mic_device")
+    for i, d in enumerate(sd.query_devices()):
+        if d["name"] == want and d["max_input_channels"] > 0 and d["hostapi"] == sd.default.hostapi:
+            return i
+    return None  # Windows default
+
+
+def mic_state(state):
+    js("window.onMic&&onMic(%s)" % json.dumps(state))
+
+
+def mic_start():
+    with MIC_LOCK:
+        if MIC["on"] or MIC["busy"]:
+            return
+        try:
+            import sounddevice as sd
+            hush()  # she shuts up while he talks
+            MIC["frames"] = []
+            MIC["stream"] = sd.InputStream(samplerate=16000, channels=1, dtype="float32", device=mic_index(),
+                                           callback=lambda data, *_: MIC["frames"].append(data.copy()))
+            MIC["stream"].start()
+            MIC["on"], MIC["since"] = True, time.time()
+            mic_state("rec")
+        except Exception as e:
+            js("onSys(%s)" % json.dumps("Mic failed: %s" % e))
+
+
+def mic_stop():
+    with MIC_LOCK:
+        if not MIC["on"]:
+            return
+        MIC["on"], MIC["busy"] = False, True
+        try:
+            MIC["stream"].stop()
+            MIC["stream"].close()
+        except Exception:
+            pass
+    threading.Thread(target=mic_finish, daemon=True).start()
+
+
+def stt_model():
+    if MIC["model"] is None:
+        if sys.stderr is None:  # windowed exe: the downloader needs somewhere to write
+            sys.stderr = open(os.devnull, "w")
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        from faster_whisper import WhisperModel
+        folder = os.path.join(DATA, "voice", "stt")
+        if not os.path.isdir(folder):
+            js("onSys('Downloading the speech model (one time, about 500 MB)...')")
+        MIC["model"] = WhisperModel("small.en", device="cpu", compute_type="int8", download_root=folder)
+    return MIC["model"]
+
+
+def mic_finish():
+    try:
+        import numpy as np
+        if not MIC["frames"]:
+            return
+        audio = np.concatenate(MIC["frames"]).reshape(-1)
+        if len(audio) < 16000 * 0.4:  # just a tap
+            return
+        if float(np.sqrt(np.mean(audio ** 2))) < 0.003:
+            js("onSys('I heard only silence. Check which mic is picked in Settings.')")
+            return
+        mic_state("think")
+        parts, _ = stt_model().transcribe(audio, language="en", beam_size=3, condition_on_previous_text=False)
+        text = " ".join(p.text.strip() for p in parts if p.no_speech_prob < 0.6).strip()
+        if not text:
+            js("onSys('Did not catch that.')")
+            return
+        for _ in range(100):  # she may be busy looking at the screen
+            if not S["busy"] or STOP_RE.fullmatch(text):
+                break
+            time.sleep(0.2)
+        if not Api().send(text):
+            js("var i=document.querySelector('#in');if(i)i.value=%s" % json.dumps(text))
+    except Exception as e:
+        js("onSys(%s)" % json.dumps("Mic failed: %s" % e))
+    finally:
+        MIC["busy"], MIC["frames"] = False, []
+        mic_state("")
+
+
+def mic_loop():
+    """Hold the talk key anywhere (also in games) to talk. Also ends clicks that run too long."""
+    held = False
+    while not QUIT[0]:
+        time.sleep(0.05)
+        try:
+            vk = MIC_KEYS.get(CFG.get("mic_key"))
+            down = bool(vk and ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+        except Exception:
+            down = False
+        if down and not held:
+            mic_start()
+        elif held and not down:
+            mic_stop()
+        held = down
+        if MIC["on"] and time.time() - MIC["since"] > 60:
+            mic_stop()
+
+
 def stop_all():
     """Hard stop: she lets go of mouse and keyboard, pending questions are denied, tool chains and play mode end."""
     hush()
@@ -860,8 +977,10 @@ def stop_all():
 
 def unload_now():
     """Stop anything she is doing, then unload the model so nothing can wake it back up."""
-    if S.get("playing") or S["busy"]:
+    S["asleep"], S["epoch"] = True, S.get("epoch", 0) + 1
+    if S.get("playing") or (S["busy"] and not S.get("auto")):
         stop_all()
+    if S.get("playing") or S["busy"]:
         for _ in range(15):
             if not S.get("playing") and not S["busy"]:
                 break
@@ -1074,6 +1193,10 @@ def reminder_loop():
                 if not due:
                     continue
                 write(REM_FILE, json.dumps([i for i in items if i not in due], ensure_ascii=False))
+            if S.get("asleep"):
+                for i in due:
+                    notice("Reminder: " + i["text"])
+                continue
             m = _ollama_model()
             S["busy"] = True
             worker(m, NUDGE_REMIND % "; ".join(i["text"] for i in due), None, True)
@@ -1787,6 +1910,19 @@ def worker(model, user_text, imgs=None, auto=False):
     if not auto:
         hush()
     full, buf, t0 = "", "", time.time()
+    S["auto"], ep = auto, S.get("epoch", 0)
+
+    def dropped():  # her own remark, cancelled by his message or by unload
+        if not (auto and S.get("epoch", 0) != ep):
+            return False
+        if S.get("asleep"):  # the cancelled request may have loaded her again
+            try:
+                http_json(OLLAMA + "/api/generate", {"model": model, "keep_alive": 0}, timeout=60)
+            except Exception:
+                pass
+        S["busy"] = False
+        return True
+
     try:
         hist = S["msgs"][-int(CFG["history_msgs"]):]
         if auto:
@@ -1796,7 +1932,7 @@ def worker(model, user_text, imgs=None, auto=False):
         sysmsg = build_system("" if auto else user_text)
         lim, full = 3, ""
         for step in range(13):
-            if S.get("stop"):
+            if S.get("stop") or (auto and S.get("epoch", 0) != ep):
                 break
             msgs = [{"role": "system", "content": sysmsg}] + hist
             body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
@@ -1805,7 +1941,7 @@ def worker(model, user_text, imgs=None, auto=False):
             full, buf, t0 = "", "", time.time()
             with urllib.request.urlopen(req, timeout=300) as r:
                 for line in r:
-                    if S.get("stop"):
+                    if S.get("stop") or (auto and S.get("epoch", 0) != ep):
                         break
                     if not line.strip():
                         continue
@@ -1821,7 +1957,7 @@ def worker(model, user_text, imgs=None, auto=False):
                         S["tps"] = j["eval_count"] / (j["eval_duration"] / 1e9)
             if buf and not auto:
                 js("onTok(%s)" % json.dumps(buf))
-            if S.get("stop"):
+            if S.get("stop") or (auto and S.get("epoch", 0) != ep):
                 break
             blocks = BLOCK_RE.findall(full) if step < lim else []
             pers = PERSONA_RE.findall(full) if step < lim else []
@@ -1870,6 +2006,8 @@ def worker(model, user_text, imgs=None, auto=False):
             if imgs and "400" in msg:
                 msg += "  (this model may not support images)"
             js("onErr(%s)" % json.dumps(msg))
+        return
+    if dropped():
         return
     mood = (MOOD_RE.findall(full) or [""])[-1].lower()
     full = MOOD_RE.sub("", full)
@@ -1977,6 +2115,7 @@ def bye_and_unload(what="", manual=False):
         http_json(OLLAMA + "/api/generate", {"model": m, "keep_alive": 0}, timeout=60)
     except Exception:
         return False
+    S["asleep"] = True
     SU["model"] = m
     return True
 
@@ -1995,6 +2134,7 @@ def smart_loop():
                 app, m = SU["app"], SU["model"]
                 SU["app"], SU["model"] = "", ""
                 if m:
+                    S["asleep"] = False
                     http_json(OLLAMA + "/api/generate", {"model": m, "keep_alive": keep_alive(),
                               "options": {"num_ctx": int(CFG["num_ctx"])}}, timeout=300)
                     S["last"] = time.time()
@@ -2017,7 +2157,7 @@ def auto_loop():
     while True:
         time.sleep(1)
         try:
-            if S["busy"] or S.get("playing") or CFG.get("quiet") or TTS["talking"]:
+            if S["busy"] or S.get("playing") or CFG.get("quiet") or TTS["talking"] or MIC["on"] or MIC["busy"] or S.get("asleep"):
                 continue
             now = time.time()
             every = float(CFG.get("talk_every_min") or 0)
@@ -2331,6 +2471,16 @@ class Api:
         except Exception:
             return []
 
+    def mic_toggle(self):
+        threading.Thread(target=mic_stop if MIC["on"] else mic_start, daemon=True).start()
+        return True
+
+    def mics(self):
+        try:
+            return mic_list()
+        except Exception:
+            return []
+
     def test_voice(self):
         speak("Hey Marshall, it's Marceline. Can you hear me?", force=True)
         return True
@@ -2341,9 +2491,10 @@ class Api:
 
     def model_action(self, model, load):
         try:
-            if not load and (S.get("playing") or S["busy"]):
+            if not load:
                 unload_now()
                 return ""
+            S["asleep"] = False
             http_json(OLLAMA + "/api/generate", {"model": model, "keep_alive": keep_alive() if load else 0,
                       "options": {"num_ctx": int(CFG["num_ctx"])}},
                       timeout=300)
@@ -2363,12 +2514,24 @@ class Api:
             else:
                 threading.Thread(target=bye_and_unload, args=("", True), daemon=True).start()
             return True
+        def keep():  # put his text back in the box
+            js("var i=document.querySelector('#in');if(i&&!i.value)i.value=%s" % json.dumps(t))
+            return False
+
         if S.get("playing"):
             js("onSys('She is playing right now. Type stop, press F12 or hit the Stop button to take her back.')")
-            return False
+            return keep()
         S["stop"] = False
+        if S["busy"] and S.get("auto"):
+            S["epoch"] = S.get("epoch", 0) + 1
+            for _ in range(300):
+                if not S["busy"]:
+                    break
+                time.sleep(0.1)
         if S["busy"]:
-            return False
+            js("onSys('She is still busy, send it again in a sec.')")
+            return keep()
+        S["asleep"] = False
         text = (text or "").strip()
         imgs, thumbs = [], []
         for u in (images or [])[:4]:
@@ -2787,7 +2950,7 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
   <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (you can also paste or drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
   <textarea id="in" rows="1" placeholder="Message..."></textarea>
   <button class="btn" id="bscr" title="Share your screen with her">&#128065; Screen</button><button class="btn" id="bquiet" title="Quiet mode: she won't talk on her own">&#128263; Quiet</button>
-  <button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632; Stop</button><button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
+  <button class="btn mic" id="bmic" title="Talk to her (click, speak, click again)">&#127908;</button><button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632; Stop</button><button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
  <section class="view" id="v-pers"><h2>Personality</h2>
   <div class="tools" id="slots" style="flex-wrap:wrap;gap:6px"></div>
   <div class="tools"><input class="in" id="pname" placeholder="Name"><input class="in" id="pgender" list="genders" placeholder="Gender / sex">
@@ -2817,7 +2980,9 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
    <div class="row"><span>Speak replies</span><label class="sw"><input type="checkbox" id="v_on"><i></i></label></div>
    <div class="row"><span>Voice</span><select class="in" id="v_name"><option value="af_aoede">Aoede</option><option value="af_nicole">Nicole</option></select></div>
    <div class="row"><span>Speed</span><input type="range" id="v_speed" min="0.6" max="1.6" step="0.1"></div>
-   <div class="row"><span></span><button class="btn" id="v_test">Test voice</button></div></div>
+   <div class="row"><span></span><button class="btn" id="v_test">Test voice</button></div>
+   <div class="row"><span>Microphone</span><select class="in" id="v_mic" style="max-width:280px"></select></div>
+   <div class="row"><span>Hold to talk key</span><select class="in" id="v_key"><option value="rctrl">Right Ctrl</option><option value="f9">F9</option><option value="f10">F10</option><option value="off">Off</option></select></div></div>
   <div class="panel"><h3>About</h3><div class="row"><span id="aboutv"></span>
    <button class="btn" id="bupd2">Check for updates</button></div></div></section>
 </main></div>
@@ -2857,6 +3022,7 @@ function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.t
 const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
+window.onMic=s=>{$('#bmic').innerHTML=s==='rec'?'&#128308;':s==='think'?'&#8987;':'&#127908;'};
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=()=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace()};
 window.onSys=t=>add('sys',t);
@@ -2932,10 +3098,12 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  $('#v_on').checked=!!CFG.voice_on;$('#v_name').value=CFG.voice;$('#v_speed').value=CFG.voice_speed;
  $('#v_on').onchange=e=>vset('voice_on',e.target.checked);$('#v_name').onchange=e=>{vset('voice',e.target.value);A().test_voice()};
  $('#v_speed').onchange=e=>vset('voice_speed',+e.target.value);$('#v_test').onclick=()=>A().test_voice();
+ A().mics().then(l=>{const m=$('#v_mic');['',...l].forEach(n=>m.add(new Option(n||'Windows default',n)));m.value=CFG.mic_device});
+ $('#v_mic').onchange=e=>vset('mic_device',e.target.value);$('#v_key').value=CFG.mic_key;$('#v_key').onchange=e=>vset('mic_key',e.target.value);
  FIELDS.forEach(([k,l])=>{const r=document.createElement('div');r.className='row';r.innerHTML=`<span>${l}</span><input class="in" id="s_${k}" style="width:${STR.includes(k)?260:110}px">`;$('#fields').appendChild(r);$('#s_'+k).value=CFG[k]});
  $('#ssave').onclick=()=>{const p={};FIELDS.forEach(([k])=>{const v=$('#s_'+k).value.trim();p[k]=STR.includes(k)?v:Number(v)});
   if(FIELDS.some(([k])=>!STR.includes(k)&&isNaN(p[k]))){toast('Numbers only in the numeric fields');return}Object.assign(CFG,p);A().save_cfg(p);toast('Settings saved')};
- $('#bsend').onclick=send;$('#bstop').onclick=()=>A().stop_all();$('#bclr').onclick=()=>{A().clear();$('#log').innerHTML=''};
+ $('#bsend').onclick=send;$('#bstop').onclick=()=>A().stop_all();$('#bmic').onclick=()=>A().mic_toggle();$('#bclr').onclick=()=>{A().clear();$('#log').innerHTML=''};
  $('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
  $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,140)+'px'};
  $('#bref').onclick=refreshModels;$('#bload').onclick=()=>act(true);$('#bunl').onclick=()=>act(false);
@@ -3010,7 +3178,7 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
  <div id="pend"></div>
  <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (or paste / drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
  <textarea id="in" rows="1" placeholder="Message..."></textarea>
- <button class="btn" id="bscr" title="Share your screen with her">&#128065;</button><button class="btn" id="bquiet" title="Quiet mode">&#128263;</button><button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632;</button><button class="btn pri" id="bsend">&#10148;</button></div>
+ <button class="btn" id="bscr" title="Share your screen with her">&#128065;</button><button class="btn" id="bquiet" title="Quiet mode">&#128263;</button><button class="btn mic" id="bmic" title="Talk to her (click, speak, click again)">&#127908;</button><button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632;</button><button class="btn pri" id="bsend">&#10148;</button></div>
 </div>
 <script>
 const $=s=>document.querySelector(s),A=()=>window.pywebview.api;
@@ -3025,6 +3193,7 @@ async function openPanel(){if(opened)return;opened=true;$('#av').classList.remov
 function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,'',im);armClose()}
+window.onMic=s=>{$('#bmic').innerHTML=s==='rec'?'&#128308;':s==='think'?'&#8987;':'&#127908;'};
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=auto=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();if(auto===true)openPanel()};
 window.onSys=t=>add('sys',t);
@@ -3057,7 +3226,7 @@ async function init(){const b=await A().boot();CFG=b.cfg;const r=document.docume
  document.addEventListener('mouseup',e=>{if(dn&&!drag&&e.button===0){opened?closePanel():openPanel()}dn=null;drag=false});
  av.addEventListener('contextmenu',e=>{e.preventDefault();A().show_main()});
  $('#mx').onclick=closePanel;$('#mopen').onclick=()=>A().show_main();$('#mquit').onclick=()=>A().quit_app();
- $('#bsend').onclick=send;$('#bstop').onclick=()=>A().stop_all();$('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
+ $('#bsend').onclick=send;$('#bstop').onclick=()=>A().stop_all();$('#bmic').onclick=()=>A().mic_toggle();$('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
  $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,90)+'px'};miniShape()}
 window.addEventListener('pywebviewready',init);
 </script></body></html>"""
@@ -3204,5 +3373,6 @@ if __name__ == "__main__":
     threading.Thread(target=reminder_loop, daemon=True).start()
     threading.Thread(target=hotkey_loop, daemon=True).start()
     threading.Thread(target=tts_loop, daemon=True).start()
+    threading.Thread(target=mic_loop, daemon=True).start()
     threading.Thread(target=mini_top_loop, daemon=True).start()
     webview.start(style_titlebar)

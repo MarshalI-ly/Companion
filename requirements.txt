@@ -5,3 +5,5 @@ pystray>=0.19
 uiautomation>=2
 kokoro-onnx>=0.6
 numpy
+faster-whisper
+sounddevice
