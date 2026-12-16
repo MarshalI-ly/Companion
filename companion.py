@@ -4,6 +4,7 @@ import urllib.error, urllib.request, webbrowser
 from datetime import datetime, timedelta
 import base64, io, shutil, atexit, difflib
 import random
+import uuid
 import queue, wave
 try:
     import winsound
@@ -84,7 +85,7 @@ DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 8192, "temperature": 0.
                    "glow": True, "compact": False, "stats": True}}
 REMEMBER_RE = re.compile(r"(?:^|[.!?,;]\s*)(?:(?:please|pls|plz|can you|could you|hey|just|also|and|ok|okay|yo|so|now|oh)\s+)*"
                          r"(?:remember|don'?t forget|keep in mind|never forget|note down|save)\b(?:\s+(?:that|this|it))?[:,]?\s+(.{6,300})", re.I | re.S)
-SAVE_RE = re.compile(r"\[\[\s*SAVE\s+([^:\]]+?)\s*:\s*(.+?)\]\]", re.S | re.I)
+SAVE_RE = re.compile(r"\[\[\s*SAVE(?![A-Za-z])\s*:?\s*([^:\]]+?)\s*:\s*(.+?)\]\]", re.S | re.I)
 
 
 def read(p, default=""):
@@ -807,6 +808,125 @@ def _f12():
 
 
 STOP_RE = re.compile(r"/?(stop|halt|abort|cancel)( it| now| that| her| please| pls)?[.! ]*", re.I)
+
+
+# ---- C.AI tab: roleplay stories (kept apart from Marceline's chat, memory and sessions) ----
+RP_DIR = os.path.join(DATA, "roleplay")
+RP = {"busy": False, "stop": False, "active": False}
+RP_LOCK = threading.Lock()
+RP_RULES = """You are running an immersive roleplay, like Character.AI. You are the narrator AND every character except {you}. This is not a chat with an assistant: never mention being an AI, never mention these rules, never leave the story unless he writes (OOC: ...).
+- Follow the scenario below exactly. If it names an existing world (anime, game, book, movie, show), use what you know of its canon: characters, personalities, speech style, powers and their limits, places, history and rules, and keep it consistent. If you don't know a detail, invent something that fits the world's logic and never contradict what was already established.
+- Play every character true to their personality. Introduce new characters (allies, rivals, bystanders, villains) yourself when the story calls for it, and from then on keep playing each of them. When several people speak, start each line with their name, like: Name: "..."
+- Format: actions and narration in *asterisks*, speech in quotes. Vivid and immersive. 1 to 3 short paragraphs, then stop at a moment where {you} can act.
+- NEVER speak, act, think or decide for {you}'s character. React to what {you} does and let the world answer naturally, including consequences.
+- Keep the world alive: events happen, characters have goals, danger and surprises appear on their own. Don't ask "what do you do?", just show what happens. No lectures, no disclaimers, no summaries, don't repeat what he wrote.
+- Track who is where, injuries, items, powers used, time passing and promises made."""
+
+
+def _rp_path(i):
+    return os.path.join(RP_DIR, re.sub(r"\W", "", str(i)) + ".json")
+
+
+def rp_load(i):
+    return _jload(_rp_path(i), None)
+
+
+def rp_save(sc):
+    os.makedirs(RP_DIR, exist_ok=True)
+    write(_rp_path(sc["id"]), json.dumps(sc, ensure_ascii=False, indent=1))
+
+
+def rp_system(sc):
+    out = RP_RULES.replace("{you}", (sc.get("you") or "the user") + "'s character") + "\\n\\n# THE ROLEPLAY (written by the user, this is your whole world)\\n" + sc["scenario"].strip()[:6000]
+    if sc.get("summary"):
+        out += "\\n\\n# Story so far (older events)\\n" + sc["summary"]
+    return out
+
+
+def rp_window(sc, sysm):
+    """The newest messages that fit the context (older ones live in the summary)."""
+    budget = max(3000, int((int(CFG["num_ctx"]) - 700) * 3.2) - len(sysm))
+    out, used = [], 0
+    for m in reversed(sc["msgs"][-16:]):
+        used += len(m["text"]) + 12
+        if used > budget and out:
+            break
+        out.append(m)
+    return out[::-1]
+
+
+def rp_compress(sid, model):
+    """Squeeze the older part of a long story into a short summary so she keeps the plot straight."""
+    sc = rp_load(sid)
+    if not sc:
+        return
+    msgs = sc["msgs"]
+    end = len(msgs) - len(rp_window(sc, rp_system(sc)))
+    start = int(sc.get("upto", 0))
+    if end - start < 8:
+        return
+    lines = "\\n".join("[%s] %s" % ("Player" if m["role"] == "user" else "Story", m["text"][:900]) for m in msgs[start:end])
+    prompt = ("Update the running summary of this roleplay. Be factual and compact (max 220 words): who the characters are and what they want, "
+              "relationships, powers shown, injuries, items, places, what happened, open promises and threats.\\n\\nPrevious summary:\\n%s\\n\\nNew events:\\n%s\\n\\n"
+              "Write only the new full summary." % (sc.get("summary") or "(none yet)", lines))
+    r = http_json(OLLAMA + "/api/chat", {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False, "think": False,
+                                         "keep_alive": keep_alive(), "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": 0.3, "num_predict": 380}}, timeout=180)
+    text = (r.get("message") or {}).get("content", "").strip()
+    with RP_LOCK:
+        sc2 = rp_load(sid)
+        if text and sc2 and len(sc2["msgs"]) >= end and sc2["msgs"][end - 1]["id"] == msgs[end - 1]["id"]:
+            sc2["summary"], sc2["upto"] = text, end
+            rp_save(sc2)
+
+
+def rp_reply(sid, kick=None):
+    """Streams the next story turn into the C.AI tab."""
+    RP["busy"], RP["stop"] = True, False
+    sc = rp_load(sid)
+    try:
+        model = _ollama_model()
+        S["asleep"] = False
+        sysm = rp_system(sc)
+        hist = [{"role": m["role"], "content": m["text"]} for m in rp_window(sc, sysm)]
+        if kick:
+            hist.append({"role": "user", "content": kick})
+        if not hist or hist[0]["role"] != "user":
+            hist.insert(0, {"role": "user", "content": "(The story begins.)"})
+        body = {"model": model, "messages": [{"role": "system", "content": sysm}] + hist, "stream": True, "think": False, "keep_alive": keep_alive(),
+                "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": 0.9, "top_p": 0.95, "repeat_penalty": 1.08, "num_predict": 520}}
+        full = ""
+        with urllib.request.urlopen(urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), UA), timeout=300) as r:
+            for line in r:
+                if RP["stop"]:
+                    break
+                if not line.strip():
+                    continue
+                tok = json.loads(line).get("message", {}).get("content", "")
+                if tok:
+                    full += tok
+                    js("window.onRpTok&&onRpTok(%s,%s)" % (json.dumps(sid), json.dumps(full)))
+        full = re.sub(r"\\[\\[.*?\\]\\]", "", full, flags=re.S).strip()
+        with RP_LOCK:
+            sc = rp_load(sid)
+            if full and sc:
+                sc["msgs"].append({"id": uuid.uuid4().hex[:8], "role": "assistant", "text": full})
+                rp_save(sc)
+        js("window.onRpDone&&onRpDone(%s,%s)" % (json.dumps(sid), json.dumps(rp_load(sid))))
+        RP["busy"] = False
+        rp_compress(sid, model)
+    except Exception as e:
+        js("onSys(%s)" % json.dumps("Story failed: %s" % e))
+        js("window.onRpDone&&onRpDone(%s,%s)" % (json.dumps(sid), json.dumps(rp_load(sid))))
+    finally:
+        RP["busy"] = False
+
+
+RP_KICK = "(Begin the story now: set the opening scene from the scenario, bring in the first characters, and let it start. Don't write {you}'s actions.)"
+
+
+def rp_run(sid, kick=False):
+    sc = rp_load(sid)
+    threading.Thread(target=rp_reply, args=(sid, RP_KICK.replace("{you}", sc.get("you") or "the user") if kick else None), daemon=True).start()
 
 
 # ---- voice (Kokoro, runs on the CPU) ----
@@ -2330,7 +2450,7 @@ def auto_loop():
     while True:
         time.sleep(1)
         try:
-            if S["busy"] or S.get("playing") or CFG.get("quiet") or TTS["talking"] or MIC["on"] or MIC["busy"] or S.get("asleep"):
+            if S["busy"] or S.get("playing") or CFG.get("quiet") or TTS["talking"] or MIC["on"] or MIC["busy"] or S.get("asleep") or RP["busy"] or RP["active"]:
                 continue
             now = time.time()
             every = float(CFG.get("talk_every_min") or 0)
@@ -2650,6 +2770,87 @@ class Api:
 
     def mic_cancel(self):
         mic_cancel()
+        return True
+
+    def rp_active(self, on):
+        RP["active"] = bool(on)
+        return True
+
+    def rp_list(self):
+        os.makedirs(RP_DIR, exist_ok=True)
+        out = []
+        for f in os.listdir(RP_DIR):
+            sc = _jload(os.path.join(RP_DIR, f), None)
+            if sc and sc.get("id"):
+                out.append({"id": sc["id"], "title": sc["title"], "n": len(sc["msgs"]), "t": sc.get("t", 0)})
+        return sorted(out, key=lambda x: -x["t"])
+
+    def rp_get(self, sid):
+        return rp_load(sid)
+
+    def rp_new(self, title, scenario, you):
+        sid = uuid.uuid4().hex[:10]
+        rp_save({"id": sid, "title": title, "scenario": scenario, "you": you, "msgs": [], "summary": "", "upto": 0, "t": time.time()})
+        return sid
+
+    def rp_edit(self, sid, title, scenario, you):
+        with RP_LOCK:
+            sc = rp_load(sid)
+            if sc:
+                sc.update(title=title, scenario=scenario, you=you)
+                rp_save(sc)
+        return True
+
+    def rp_delete(self, sid):
+        try:
+            os.remove(_rp_path(sid))
+        except OSError:
+            pass
+        return True
+
+    def rp_start(self, sid):
+        if not RP["busy"]:
+            rp_run(sid, kick=True)
+        return True
+
+    def rp_send(self, sid, text):
+        if RP["busy"] or not (text or "").strip():
+            return None
+        with RP_LOCK:
+            sc = rp_load(sid)
+            sc["msgs"].append({"id": uuid.uuid4().hex[:8], "role": "user", "text": text.strip()})
+            sc["t"] = time.time()
+            rp_save(sc)
+        rp_run(sid)
+        return sc
+
+    def rp_regen(self, sid):
+        if RP["busy"]:
+            return None
+        with RP_LOCK:
+            sc = rp_load(sid)
+            if sc["msgs"] and sc["msgs"][-1]["role"] == "assistant":
+                sc["msgs"].pop()
+            rp_save(sc)
+        rp_run(sid, kick=not sc["msgs"])
+        return sc
+
+    def rp_rewind(self, sid, mid):
+        """Go back to a message: everything after it is erased, from the chat and from her memory."""
+        if RP["busy"]:
+            return rp_load(sid)
+        with RP_LOCK:
+            sc = rp_load(sid)
+            ids = [m["id"] for m in sc["msgs"]]
+            if mid in ids:
+                sc["msgs"] = sc["msgs"][:ids.index(mid) + 1]
+                if int(sc.get("upto", 0)) > len(sc["msgs"]):
+                    sc["summary"], sc["upto"] = "", 0
+                rp_save(sc)
+        return sc
+
+    def rp_stop(self):
+        RP["stop"] = True
         return True
 
     def mics(self):
@@ -3100,7 +3301,7 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 #emo .eo{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:9px;font-size:13px;cursor:pointer;white-space:nowrap}
 #emo .eo span{font-size:18px}
 #emo .eo.on{background:color-mix(in srgb,var(--a) 30%,transparent)}
-#in{flex:1;background:none;border:0;outline:none;resize:none;max-height:140px;padding:6px 0;user-select:text}
+#in,#rp-in{flex:1;background:none;border:0;outline:none;resize:none;max-height:140px;padding:6px 0;user-select:text}
 .tools{display:flex;gap:10px;align-items:center;margin-bottom:12px}
 .ed{flex:1;width:100%;resize:none;border-radius:18px;border:1px solid var(--line);background:var(--glass);backdrop-filter:blur(var(--blur));padding:14px;outline:none;user-select:text;font:13px/1.5 Consolas,monospace}
 .ed:focus{border-color:var(--a)}
@@ -3123,6 +3324,16 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 .mrow{display:flex;gap:10px;justify-content:center}
 #toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);z-index:60;padding:10px 18px;border-radius:999px;background:rgba(24,22,38,.95);border:1px solid var(--line);opacity:0;pointer-events:none;transition:.25s}
 #toast.on{opacity:1;transform:translate(-50%,0)}
+#v-rp{display:flex;flex-direction:column;overflow:hidden}
+.rpbox{display:none;flex-direction:column;flex:1;min-height:0}
+.rpcard{display:flex;align-items:center;gap:12px;max-width:620px;padding:14px 16px;margin-bottom:10px;border-radius:16px;background:var(--glass);border:1px solid var(--line);cursor:pointer}
+.rpcard b{flex:1}.rpcard:hover{border-color:var(--a)}
+#rp-log{flex:1;overflow:auto;padding-right:6px;user-select:text}
+.rpm{display:flex;flex-direction:column;align-items:flex-start}.rpm.user{align-items:flex-end}
+.rpm .msg{max-width:84%}.msg i{opacity:.85}
+.rw{opacity:0;background:none;border:0;color:var(--mute);font-size:11px;cursor:pointer;padding:0 8px;transition:.2s}.rpm:hover .rw{opacity:1}.rw:hover{color:var(--text)}
+#rf textarea{width:100%;min-height:220px;resize:vertical;padding:12px;border-radius:12px;margin:6px 0 12px}
+#rf input{width:100%;margin:6px 0 12px}
 </style></head><body>
 <div class="bg"><div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div></div>
 <header class="top pywebview-drag-region">
@@ -3141,6 +3352,18 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
   <textarea id="in" rows="1" placeholder="Message..."></textarea>
   <button class="btn" id="bscr" title="Share your screen with her">&#128065; Screen</button><button class="btn" id="bquiet" title="Quiet mode: she won't talk on her own">&#128263; Quiet</button>
   <button class="btn mic" id="bmic" title="Talk to her (click, speak, click again)">&#127908;</button><button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632; Stop</button><button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
+ <section class="view" id="v-rp"><h2>C.AI Roleplay</h2>
+  <div class="rpbox" id="rp-list"><div class="tools" style="margin-bottom:14px"><button class="btn pri" id="rp-new">+ New story</button></div><div id="rp-cards"></div></div>
+  <div class="rpbox" id="rp-form"><div class="panel" id="rf" style="max-width:760px"><input type="hidden" id="rf-id">
+   <label class="mute">Story title</label><input class="in" id="rf-title" placeholder="My Hero Academia: new class">
+   <label class="mute">Your character's name (the one you play)</label><input class="in" id="rf-you" placeholder="Kai">
+   <label class="mute">The whole roleplay: the world, the rules, who you are, how it starts. She plays every other character and knows the logic.</label>
+   <textarea class="in" id="rf-sc" placeholder="Example: My Hero Academia. I'm a first-year at UA with a quirk that lets me copy other quirks for 60 seconds. The story starts on the first day of the entrance exam. Use canon characters and quirk rules, and add new students and villains as needed."></textarea>
+   <div class="mrow"><button class="btn" id="rf-cancel">Cancel</button><button class="btn pri" id="rf-ok">Start story</button></div></div></div>
+  <div class="rpbox" id="rp-story"><div class="tools" style="margin-bottom:8px;gap:8px"><button class="btn" id="rs-back">&#8592; Stories</button><b id="rs-title" style="flex:1"></b>
+   <button class="btn" id="rs-edit">&#9998; Scenario</button><button class="btn" id="rs-regen">&#8635; Regenerate</button><button class="btn" id="rs-stop" style="color:#ff8a8a;display:none">&#9632; Stop</button></div>
+   <div id="rp-log"></div>
+   <div class="bar"><textarea id="rp-in" rows="1" placeholder="*Do something* or say something... (Enter to send)"></textarea><button class="btn pri" id="rp-send">Send</button></div></div></section>
  <section class="view" id="v-pers"><h2>Personality</h2>
   <div class="tools" id="slots" style="flex-wrap:wrap;gap:6px"></div>
   <div class="tools"><input class="in" id="pname" placeholder="Name"><input class="in" id="pgender" list="genders" placeholder="Gender / sex">
@@ -3181,7 +3404,7 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 const $=s=>document.querySelector(s),A=()=>window.pywebview.api;
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const THEMES={silk:['#a78bfa','#f472b6'],ocean:['#38bdf8','#818cf8'],rose:['#fb7185','#f59e0b'],mint:['#34d399','#22d3ee'],mono:['#e5e7eb','#94a3b8']};
-const NAV=[['chat','Chat','<path d="M21 12a8 8 0 0 1-11.6 7.1L3 21l1.9-6.2A8 8 0 1 1 21 12z"/>'],
+const NAV=[['rp','C.AI','<path d="M12 3l2.4 5 5.6.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.6-.8z"/>'],['chat','Chat','<path d="M21 12a8 8 0 0 1-11.6 7.1L3 21l1.9-6.2A8 8 0 1 1 21 12z"/>'],
 ['pers','Persona','<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8"/>'],
 ['mem','Memory','<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'],
 ['mon','Monitor','<path d="M3 12h4l3-8 4 16 3-8h4"/>'],
@@ -3202,7 +3425,7 @@ function ask(title,body,o={}){return new Promise(res=>{const m=modal(`<h3>${titl
 
 function show(v){document.querySelectorAll('.view').forEach(e=>e.classList.toggle('active',e.id==='v-'+v));
  document.querySelectorAll('.nav').forEach(e=>e.classList.toggle('active',e.dataset.v===v));
- if(v==='pers')loadPers();if(v==='mem')refreshMem();if(v==='mon')poll()}
+ A().rp_active(v==='rp');if(v==='rp')rpOpen();if(v==='pers')loadPers();if(v==='mem')refreshMem();if(v==='mon')poll()}
 
 /* chat */
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
@@ -3217,6 +3440,33 @@ function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=()=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace()};
 window.onSys=t=>add('sys',t);
+
+/* C.AI roleplay tab */
+let RPID=null,RPBUSY=false,RPB=null;
+const rpEsc=t=>t.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const rpFmt=t=>rpEsc(t).replace(/\*([^*\n]+)\*/g,'<i>$1</i>');
+const rpPane=n=>['rp-list','rp-form','rp-story'].forEach(p=>$('#'+p).style.display=p===n?'flex':'none');
+const rpBusy=b=>{RPBUSY=b;$('#rs-stop').style.display=b?'':'none';$('#rs-regen').disabled=b;if(b)RPB=rpBubble('assistant','...')};
+function rpBubble(role,text,mid){const d=document.createElement('div');d.className='rpm '+role;const b=document.createElement('div');b.className='msg '+(role==='user'?'user':'bot');b.innerHTML=rpFmt(text);d.appendChild(b);
+ if(mid){const r=document.createElement('button');r.className='rw';r.title='Go back to this message';r.textContent='\u27F2 Rewind here';r.onclick=()=>rpRewind(mid);d.appendChild(r)}
+ const l=$('#rp-log');l.appendChild(d);l.scrollTop=l.scrollHeight;return b}
+function rpRender(sc){const l=$('#rp-log');l.innerHTML='';sc.msgs.forEach(m=>rpBubble(m.role,m.text,m.id))}
+async function rpOpen(){RPID=null;rpPane('rp-list');const l=await A().rp_list(),box=$('#rp-cards');box.innerHTML='';
+ if(!l.length)box.innerHTML='<p class="mute">No stories yet. Press New story and describe your world.</p>';
+ l.forEach(s=>{const c=document.createElement('div');c.className='rpcard';c.innerHTML='<b>'+rpEsc(s.title)+'</b><span class="mute">'+s.n+' messages</span><button class="btn" title="Delete">&#10005;</button>';
+  c.onclick=()=>rpStory(s.id);c.querySelector('button').onclick=async e=>{e.stopPropagation();if(await ask('Delete this story?','It is erased for good.',{ok:'Delete'})){await A().rp_delete(s.id);rpOpen()}};box.appendChild(c)})}
+function rpForm(sc){rpPane('rp-form');$('#rf-id').value=sc?sc.id:'';$('#rf-title').value=sc?sc.title:'';$('#rf-you').value=sc?sc.you:'';$('#rf-sc').value=sc?sc.scenario:'';$('#rf-ok').textContent=sc?'Save scenario':'Start story'}
+async function rpStory(id,start){RPID=id;const sc=await A().rp_get(id);if(!sc)return rpOpen();rpPane('rp-story');$('#rs-title').textContent=sc.title;rpRender(sc);RPBUSY=false;rpBusy(false);if(start&&!sc.msgs.length){rpBusy(true);A().rp_start(id)}}
+async function rpSave(){const id=$('#rf-id').value,t=$('#rf-title').value.trim()||'Untitled story',sc=$('#rf-sc').value.trim(),you=$('#rf-you').value.trim();if(!sc)return toast('Write the roleplay first');
+ if(id){await A().rp_edit(id,t,sc,you);rpStory(id)}else rpStory(await A().rp_new(t,sc,you),true)}
+async function rpSend(){if(RPBUSY)return;const t=$('#rp-in').value.trim();if(!t)return;$('#rp-in').value='';const sc=await A().rp_send(RPID,t);if(sc){rpRender(sc);rpBusy(true)}}
+async function rpRegen(){if(RPBUSY)return;const sc=await A().rp_regen(RPID);if(sc){rpRender(sc);rpBusy(true)}}
+async function rpRewind(mid){if(RPBUSY)return;if(await ask('Go back to this message?','Everything after it is erased, and she forgets it too.',{ok:'Go back'}))rpRender(await A().rp_rewind(RPID,mid))}
+window.onRpTok=(id,t)=>{if(id===RPID&&RPB){RPB.innerHTML=rpFmt(t);$('#rp-log').scrollTop=1e9}};
+window.onRpDone=(id,sc)=>{if(id!==RPID)return;RPB=null;RPBUSY=false;$('#rs-stop').style.display='none';$('#rs-regen').disabled=false;if(sc)rpRender(sc)};
+$('#rp-new').onclick=()=>rpForm(null);$('#rf-cancel').onclick=()=>RPID?rpStory(RPID):rpOpen();$('#rf-ok').onclick=rpSave;$('#rs-back').onclick=rpOpen;
+$('#rs-edit').onclick=async()=>rpForm(await A().rp_get(RPID));$('#rs-regen').onclick=rpRegen;$('#rs-stop').onclick=()=>A().rp_stop();$('#rp-send').onclick=rpSend;
+$('#rp-in').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();rpSend()}});
 window.askEdit=async(id,path,diff,isNew)=>{const ok=await ask(isNew?'She wants to create a file':'She wants to edit a file','<b>'+esc(path)+'</b><pre style="max-height:260px;overflow:auto;white-space:pre-wrap;font-size:12px;margin-top:8px;text-align:left">'+esc(diff)+'</pre>',{ok:'Allow'});A().edit_answer(id,!!ok)};
 window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw)+workStatus(raw);scroll()};
 window.onDone=p=>{mood=p.mood||'';if(!botEl)return;{const i=botEl.previousSibling;if(i&&i.classList&&i.classList.contains('mav'))i.src=SP[mood]||SP.idle};if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved → '+f));
