@@ -835,6 +835,7 @@ RP_RULES = """You are running an immersive roleplay, like Character.AI. You are 
 - Format: actions and narration in *asterisks*, speech in quotes. Vivid and immersive. 1 to 3 short paragraphs, then stop at a moment where {you} can act.
 - NEVER speak, act, think or decide for {you}'s character. React to what {you} does and let the world answer naturally, including consequences.
 - Keep the world alive: events happen, characters have goals, danger and surprises appear on their own. Don't ask "what do you do?", just show what happens. No lectures, no disclaimers, no summaries, don't repeat what he wrote.
+- If a character asks {you} a question, waits for {you}'s answer, or the story reaches a moment that needs {you}'s decision or action, end that reply with the exact marker <<YOUR TURN>> on its own line. Only then. Otherwise keep the story moving.
 - Track who is where, injuries, items, powers used, time passing and promises made."""
 
 
@@ -905,8 +906,17 @@ def rp_reply(sid, kick=None):
         S["asleep"] = False
         sysm = rp_system(sc)
         hist = [{"role": m["role"], "content": m["text"]} for m in rp_window(sc, sysm)]
+        if not kick and hist and hist[-1]["role"] == "assistant":  # nothing new from him: just keep going
+            kick = RP_CONT.replace("{you}", rp_you(sc))
         if kick:
             hist.append({"role": "user", "content": kick})
+        merged = []  # same speaker twice in a row (after several continues) becomes one turn
+        for m in hist:
+            if merged and merged[-1]["role"] == m["role"]:
+                merged[-1] = {"role": m["role"], "content": merged[-1]["content"] + "\n\n" + m["content"]}
+            else:
+                merged.append(m)
+        hist = merged
         if not hist or hist[0]["role"] != "user":
             hist.insert(0, {"role": "user", "content": "(The story begins.)"})
         body = {"model": model, "messages": [{"role": "system", "content": sysm}] + hist, "stream": True, "think": False, "keep_alive": keep_alive(),
@@ -923,27 +933,31 @@ def rp_reply(sid, kick=None):
                     full += tok
                     js("window.onRpTok&&onRpTok(%s,%s)" % (json.dumps(sid), json.dumps(full)))
         full = re.sub(r"\[\[.*?\]\]", "", full, flags=re.S).strip()
+        waiting = "<<YOUR TURN>>" in full or bool(re.search(r'\?["\u201d*)_\s]*$', full))  # he is asked something: his move
+        full = full.replace("<<YOUR TURN>>", "").strip()
         with RP_LOCK:
             sc = rp_load(sid)
             if full and sc:
                 sc["msgs"].append({"id": uuid.uuid4().hex[:8], "role": "assistant", "text": full})
                 rp_save(sc)
-        js("window.onRpDone&&onRpDone(%s,%s)" % (json.dumps(sid), json.dumps(rp_load(sid))))
+        js("window.onRpDone&&onRpDone(%s,%s,%s)" % (json.dumps(sid), json.dumps(rp_load(sid)), json.dumps(waiting)))
         RP["busy"] = False
         rp_compress(sid, model)
     except Exception as e:
         js("onSys(%s)" % json.dumps("Story failed: %s" % e))
-        js("window.onRpDone&&onRpDone(%s,%s)" % (json.dumps(sid), json.dumps(rp_load(sid))))
+        js("window.onRpDone&&onRpDone(%s,%s,true)" % (json.dumps(sid), json.dumps(rp_load(sid))))
     finally:
         RP["busy"] = False
 
 
+RP_CONT = "(Continue the story. Do not wait for {you}: move the scene forward on its own with what happens next, what the characters do and say, and new developments. Never write {you}'s actions or words.)"
 RP_KICK = "(Begin the story now: set the opening scene from the scenario, bring in the first characters, and let it start. Don't write {you}'s actions.)"
 
 
-def rp_run(sid, kick=False):
+def rp_run(sid, kick=False, cont=False):
     sc = rp_load(sid)
-    threading.Thread(target=rp_reply, args=(sid, RP_KICK.replace("{you}", rp_you(sc)) if kick else None), daemon=True).start()
+    text = RP_KICK if kick else RP_CONT if cont else None
+    threading.Thread(target=rp_reply, args=(sid, text.replace("{you}", rp_you(sc)) if text else None), daemon=True).start()
 
 
 # ---- voice (Kokoro, runs on the CPU) ----
@@ -2853,8 +2867,12 @@ class Api:
         return True
 
     def rp_send(self, sid, text):
-        if RP["busy"] or not (text or "").strip():
+        if RP["busy"]:
             return None
+        if not (text or "").strip():  # empty send = let the story move on by itself
+            sc = rp_load(sid)
+            rp_run(sid, kick=not sc["msgs"], cont=bool(sc["msgs"]))
+            return sc
         with RP_LOCK:
             sc = rp_load(sid)
             sc["msgs"].append({"id": uuid.uuid4().hex[:8], "role": "user", "text": text.strip()})
@@ -3408,9 +3426,9 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
     <label style="display:flex;gap:8px;align-items:center;margin-bottom:12px"><input type="checkbox" id="pp-def"> Use as my default in every story</label>
     <div class="mrow"><button class="btn" id="pp-cancel">Cancel</button><button class="btn pri" id="pp-ok">Save persona</button></div></div></div>
   <div class="rpbox" id="rp-story"><div class="tools" style="margin-bottom:8px;gap:8px"><button class="btn" id="rs-back">&#8592; Stories</button><b id="rs-title" style="flex:1"></b>
-   <button class="btn" id="rs-edit">&#9998; Scenario</button><button class="btn" id="rs-regen">&#8635; Regenerate</button><button class="btn" id="rs-stop" style="color:#ff8a8a;display:none">&#9632; Stop</button></div>
+   <button class="btn" id="rs-edit">&#9998; Scenario</button><button class="btn" id="rs-cont" title="Keep the story going without writing anything">&#9654; Continue</button><button class="btn" id="rs-auto" title="Keeps the story going until a character asks you something or needs you to act">&#9193; Auto</button><button class="btn" id="rs-regen">&#8635; Regenerate</button><button class="btn" id="rs-stop" style="color:#ff8a8a;display:none">&#9632; Stop</button></div>
    <div id="rp-log"></div>
-   <div class="bar"><textarea id="rp-in" rows="1" placeholder="*Do something* or say something... (Enter to send)"></textarea><button class="btn pri" id="rp-send">Send</button></div></div></section>
+   <div class="bar"><textarea id="rp-in" rows="1" placeholder="*Do something* or say something... or leave it empty and press Send to keep the story going"></textarea><button class="btn pri" id="rp-send">Send</button></div></div></section>
  <section class="view" id="v-pers"><h2>Personality</h2>
   <div class="tools" id="slots" style="flex-wrap:wrap;gap:6px"></div>
   <div class="tools"><input class="in" id="pname" placeholder="Name"><input class="in" id="pgender" list="genders" placeholder="Gender / sex">
@@ -3505,14 +3523,17 @@ async function rpOpen(){RPID=null;rpPane('rp-list');const l=await A().rp_list(),
 async function rpForm(sc){const ps=await A().rp_personas(),d=ps.find(p=>p.default),sel=$('#rf-persona');sel.innerHTML='';
  sel.add(new Option(d?'Default persona ('+d.name+')':'No persona yet (the world will just call you "you")',''));ps.forEach(p=>sel.add(new Option(p.name,p.id)));sel.value=sc&&sc.persona||'';
  rpPane('rp-form');$('#rf-id').value=sc?sc.id:'';$('#rf-title').value=sc?sc.title:'';$('#rf-sc').value=sc?sc.scenario:'';$('#rf-ok').textContent=sc?'Save scenario':'Start story'}
-async function rpStory(id,start){RPID=id;const sc=await A().rp_get(id);if(!sc)return rpOpen();rpPane('rp-story');$('#rs-title').textContent=sc.title;rpRender(sc);RPBUSY=false;rpBusy(false);if(start&&!sc.msgs.length){rpBusy(true);A().rp_start(id)}}
+async function rpStory(id,start){RPID=id;RPAUTO=false;rpAutoBtn();const sc=await A().rp_get(id);if(!sc)return rpOpen();rpPane('rp-story');$('#rs-title').textContent=sc.title;rpRender(sc);RPBUSY=false;rpBusy(false);if(start&&!sc.msgs.length){rpBusy(true);A().rp_start(id)}}
 async function rpSave(){const id=$('#rf-id').value,t=$('#rf-title').value.trim()||'Untitled story',sc=$('#rf-sc').value.trim(),you=$('#rf-persona').value;if(!sc)return toast('Write the roleplay first');
  if(id){await A().rp_edit(id,t,sc,you);rpStory(id)}else rpStory(await A().rp_new(t,sc,you),true)}
-async function rpSend(){if(RPBUSY)return;const t=$('#rp-in').value.trim();if(!t)return;$('#rp-in').value='';const sc=await A().rp_send(RPID,t);if(sc){rpRender(sc);rpBusy(true)}}
+let RPAUTO=false,RPN=0;
+const rpAutoBtn=()=>$('#rs-auto').classList.toggle('pri',RPAUTO);
+async function rpSend(auto){if(RPBUSY)return;const t=auto===true?'':$('#rp-in').value.trim();$('#rp-in').value='';if(auto!==true)RPN=0;const sc=await A().rp_send(RPID,t);if(sc){rpRender(sc);rpBusy(true)}}
 async function rpRegen(){if(RPBUSY)return;const sc=await A().rp_regen(RPID);if(sc){rpRender(sc);rpBusy(true)}}
 async function rpRewind(mid){if(RPBUSY)return;if(await ask('Go back to this message?','Everything after it is erased, and she forgets it too.',{ok:'Go back'}))rpRender(await A().rp_rewind(RPID,mid))}
-window.onRpTok=(id,t)=>{if(id===RPID&&RPB){RPB.innerHTML=rpFmt(t);$('#rp-log').scrollTop=1e9}};
-window.onRpDone=(id,sc)=>{if(id!==RPID)return;RPB=null;RPBUSY=false;$('#rs-stop').style.display='none';$('#rs-regen').disabled=false;if(sc)rpRender(sc)};
+window.onRpTok=(id,t)=>{if(id===RPID&&RPB){RPB.innerHTML=rpFmt(t.replace(/<<[^>]*>?>?$/,''));$('#rp-log').scrollTop=1e9}};
+window.onRpDone=(id,sc,wait)=>{if(id!==RPID)return;RPB=null;RPBUSY=false;$('#rs-stop').style.display='none';$('#rs-regen').disabled=false;if(sc)rpRender(sc);
+ if(RPAUTO){if(wait){RPAUTO=false;rpAutoBtn();toast("It's your turn")}else if(++RPN>25){RPAUTO=false;rpAutoBtn();toast('Auto stopped after 25 turns')}else setTimeout(()=>{if(RPAUTO&&!RPBUSY&&RPID===id)rpSend(true)},1500)}};
 async function ppOpen(){rpPane('rp-pers-pane');$('#pp-form').style.display='none';const ps=await A().rp_personas(),box=$('#pp-list');box.innerHTML='';
  if(!ps.length)box.innerHTML='<p class="mute">No personas yet. Make one and every story will know who you are.</p>';
  ps.forEach(p=>{const c=document.createElement('div');c.className='rpcard';c.innerHTML='<b>'+rpEsc(p.name)+(p.default?' <span class="mute">(default)</span>':'')+'</b><span class="mute">'+rpEsc(p.desc.slice(0,60))+'</span><button class="btn" title="Delete">&#10005;</button>';
@@ -3521,7 +3542,8 @@ function ppForm(p){$('#pp-form').style.display='';$('#pp-id').value=p?p.id:'';$(
 $('#rp-pers').onclick=ppOpen;$('#pp-back').onclick=rpOpen;$('#pp-new').onclick=()=>ppForm(null);$('#pp-cancel').onclick=()=>$('#pp-form').style.display='none';
 $('#pp-ok').onclick=async()=>{const n=$('#pp-name').value.trim();if(!n)return toast('Give it a name');await A().rp_persona_save($('#pp-id').value,n,$('#pp-desc').value,$('#pp-def').checked);ppOpen()};
 $('#rp-new').onclick=()=>rpForm(null);$('#rf-cancel').onclick=()=>RPID?rpStory(RPID):rpOpen();$('#rf-ok').onclick=rpSave;$('#rs-back').onclick=rpOpen;
-$('#rs-edit').onclick=async()=>rpForm(await A().rp_get(RPID));$('#rs-regen').onclick=rpRegen;$('#rs-stop').onclick=()=>A().rp_stop();$('#rp-send').onclick=rpSend;
+$('#rs-edit').onclick=async()=>rpForm(await A().rp_get(RPID));$('#rs-regen').onclick=rpRegen;$('#rs-stop').onclick=()=>{RPAUTO=false;rpAutoBtn();A().rp_stop()};$('#rp-send').onclick=()=>rpSend();$('#rs-cont').onclick=()=>rpSend(true);
+$('#rs-auto').onclick=()=>{RPAUTO=!RPAUTO;RPN=0;rpAutoBtn();if(RPAUTO&&!RPBUSY)rpSend(true)};
 $('#rp-in').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();rpSend()}});
 window.askEdit=async(id,path,diff,isNew)=>{const ok=await ask(isNew?'She wants to create a file':'She wants to edit a file','<b>'+esc(path)+'</b><pre style="max-height:260px;overflow:auto;white-space:pre-wrap;font-size:12px;margin-top:8px;text-align:left">'+esc(diff)+'</pre>',{ok:'Allow'});A().edit_answer(id,!!ok)};
 window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw)+workStatus(raw);scroll()};
