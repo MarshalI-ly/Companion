@@ -82,6 +82,8 @@ DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.
             "repo": DEFAULT_REPO,
             "ui": {"theme": "silk", "a": "#a78bfa", "a2": "#f472b6", "blur": 24,
                    "glow": True, "compact": False, "stats": True}}
+REMEMBER_RE = re.compile(r"(?:^|[.!?,;]\s*)(?:(?:please|pls|plz|can you|could you|hey|just|also|and|ok|okay|yo|so|now|oh)\s+)*"
+                         r"(?:remember|don'?t forget|keep in mind|never forget|note down|save)\b(?:\s+(?:that|this|it))?[:,]?\s+(.{6,300})", re.I | re.S)
 SAVE_RE = re.compile(r"\[\[\s*SAVE\s+([^:\]]+?)\s*:\s*(.+?)\]\]", re.S | re.I)
 
 
@@ -496,11 +498,20 @@ def build_system(user_text):
             notes.append(f"## {stem}\n" + read(os.path.join(MEM_DIR, stem + ".md"))[-1500:])
         if len(notes) >= 4:
             break
+    core_text = read(os.path.join(MEM_DIR, "core.md"))[-3000:]
+    shown = set(core_text.splitlines()) | set("\n".join(notes).splitlines())
+    recalled = []
+    for stem in files:
+        for line in read(os.path.join(MEM_DIR, stem + ".md")).splitlines():
+            if line.startswith("- ") and line not in shown and words & set(re.findall(r"[a-z0-9]{4,}", line.lower())):
+                recalled.append(f"[{stem}] {line}")
+    notes += ["## Other things you remember that fit what he said"] + recalled[-12:] if recalled else []
     return (persona() + "\n\n# Your memory\n"
             "You have a persistent memory folder on this PC. To remember something, write "
             "[[SAVE name: the fact]] anywhere in your reply. Use name 'core' for important facts you always "
             "need, or a short topic name (e.g. 'user_games') for the rest. The app removes these tags and "
-            "writes them to disk. Only save durable things worth remembering, and never mention the tags.\n"
+            "writes them to disk and tells him it saved. Whenever he asks you to remember something, ALWAYS write the tag, in the same reply. "
+            "Use what is in your memory when it fits the chat. Only save durable things worth remembering, and never mention the tags.\n"
             + (f"\n# Your face\nYou have a little face on screen. You control it. Put [[mood:X]] at the end of your reply, where X is one of "
                f"{', '.join(m for m in MOODS if m in SPRITES)}, whenever you feel something. Pick whatever fits how you actually feel "
                "about what was said (funny = laugh, teasing = smug, bothered = annoyed, etc.), as often as you like. "
@@ -511,7 +522,7 @@ def build_system(user_text):
             "the app runs the lookup, shows him what you opened, and gives you the result so you can answer. Never mention the tags.\n"
             "To create or edit a file write [[WRITE: path]]\nthe complete new file text\n[[/WRITE]] (replaces the file) or "
             "[[APPEND: path]]\ntext to add\n[[/APPEND]]. Inside your own folder it applies right away (an old copy is kept); anywhere else he has to approve it first. "
-            "You can't write programs or scripts (.exe .bat .ps1 ...). To rewrite your own personality write [[PERSONA]]\nthe complete new personality text\n[[/PERSONA]] "
+            "You can't write .exe .bat .ps1 files. To make a small app: WRITE the complete file into sandbox\\name.py (Python, standard library only) or \"\n            \"sandbox\\name.html (one self-contained file, no external links). For Python also write [[RUN: sandbox\\name.py]] in the same reply; HTML opens by itself in a preview window. \"\n            \"You get back any crash or script error, so fix the file and run it again, up to 5 times. Keep apps small. Never say it works unless the result says so. To rewrite your own personality write [[PERSONA]]\nthe complete new personality text\n[[/PERSONA]] "
             "(it replaces the current one, so include everything you want to keep; he can undo it). Only do this when he asks or you really need to.\n"
             + ("\n# Screen\nScreen sharing is ON: a screenshot of his screen is attached to his messages, and you glance at it on your own now and then. "
                "So yes, you can see his screen. Describe what you actually see in it.\n" if S.get("screen") else "")
@@ -613,6 +624,33 @@ def ask_approval(path, diff, is_new):
     return EDIT_WAIT.pop(eid, [None, False])[1]
 
 
+PREV = {"w": None, "loaded": threading.Event()}
+
+
+def preview_html(p):
+    """Open her page in a preview window (reloads on every edit) and return the script errors it threw."""
+    hook = ("<script>window.__errs=[];addEventListener('error',e=>__errs.push(e.message+' (line '+e.lineno+')'));"
+            "addEventListener('unhandledrejection',e=>__errs.push(String(e.reason)));</script>")
+    src = read(p)
+    d = os.path.join(DATA, "sandbox", "_preview")
+    os.makedirs(d, exist_ok=True)
+    f = os.path.join(d, os.path.basename(p))
+    write(f, re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + hook, src, count=1, flags=re.I) if re.search(r"<head", src, re.I) else hook + src)
+    url = "file:///" + f.replace("\\", "/")
+    PREV["loaded"].clear()
+    if PREV["w"] is None:
+        w = webview.create_window("Preview: " + os.path.basename(p), url=url, width=1000, height=720)
+        w.events.loaded += lambda: PREV["loaded"].set()
+        w.events.closed += lambda: PREV.update(w=None)
+        PREV["w"] = w
+    else:
+        PREV["w"].load_url(url)
+    PREV["loaded"].wait(10)
+    time.sleep(1.5)  # let its scripts run
+    errs = json.loads(PREV["w"].evaluate_js("JSON.stringify(window.__errs||[])") or "[]")
+    return errs[:5]
+
+
 def apply_edit(kind, path, content):
     raw = path.strip().strip('"').strip("'")
     try:
@@ -646,6 +684,12 @@ def apply_edit(kind, path, content):
         msg = ("She created " if not exists else "She edited ") + p + "\n" + diff + ("\n(old copy saved in history/edits)" if exists else "")
         sess_log(msg.split("\n")[0])
         js("onSys(%s)" % json.dumps(msg))
+        if own and p.lower().endswith((".html", ".htm")) and _inside(p, os.path.join(DATA, "sandbox")):
+            try:
+                errs = preview_html(p)
+                return "done. Opened in a preview window for him. " + ("FAILED, script errors: " + " | ".join(errs) if errs else "No script errors.")
+            except Exception as e:
+                return "done. (The preview window could not open: %s)" % e
         return "done"
     except Exception as e:
         return "error: %s" % e
@@ -703,7 +747,7 @@ def file_tool(kind, path):
 
 
 # ---------------------------------------------------------------- tools (search, reminders, PC control, scripts, chats)
-TOOL_NAMES = ("WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
+TOOL_NAMES = ("WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
               "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD")
 TOOL_RE = re.compile(r"\[\[\s*(" + TOOL_NAMES + r")\s*(?::\s*(.*?))?\s*\]\]", re.I | re.S)
 PY_RE = re.compile(r"\[\[\s*PY\s*\]\]\n?(.*?)\[\[\s*/\s*PY\s*\]\]", re.S | re.I)
@@ -723,12 +767,12 @@ PLAY_SYS = ("\n\n# You are controlling his PC right now\nGoal: %s\nEach turn you
             "that space). Write ONE short sentence about what you see and do, then up to 4 action tags, in order: [[CLICK: x,y]] "
             "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: name]] "
             "[[HOLD: key, seconds]] [[FOCUS: window name]] [[SPOT: saved name]] [[ELEMENTS]] [[SAVESPOT: name]] [[WAIT: seconds]]. When the goal is done, or you are stuck, or something looks unsafe, end "
-            "with [[DONE: one line for him]]. Never use any other tags. Windows tips: Task Manager is [[KEY: ctrl+shift+esc]]; first check what is already open (the open windows are listed for you, or use [[WINDOWS]]) and switch to it with [[FOCUS: name]], e.g. [[FOCUS: discord]]; only launch an app that is not open, with [[KEY: win]], [[TYPE: its name]], [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him. Use keyboard shortcuts when you know them (Discord: ctrl+k opens the quick switcher, type a name, then enter). Before you TYPE or press enter, check the focused window is the right app and click the right text box first; never type into the wrong window.")
+            "with [[DONE: one line for him]]. Never use any other tags. Windows tips: to close or end an app use [[CLOSE: name]] (it force-closes and tells you if it worked; [[PROCS]] lists exact names), never Task Manager, and only say it is closed if the result says so; first check what is already open (the open windows are listed for you, or use [[WINDOWS]]) and switch to it with [[FOCUS: name]], e.g. [[FOCUS: discord]]; only launch an app that is not open, with [[KEY: win]], [[TYPE: its name]], [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him. Use keyboard shortcuts when you know them (Discord: ctrl+k opens the quick switcher, type a name, then enter). Before you TYPE or press enter, check the focused window is the right app and click the right text box first; never type into the wrong window.")
 TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs it and gives you the result so you can answer. "
              "Never mention the tags. [[SEARCH: query]] web search. [[WEATHER: place]] weather and forecast. [[WEB: url]] read a web page. [[REMIND: 10 | text]] reminder "
              "(minutes, or 30s, 2h, or a clock time like 17:30; [[REMIND: list]] lists them). [[CLIPGET]] / [[CLIPSET: text]] "
-             "clipboard. [[OPEN: app, folder or url]]. [[CLOSE: app]] (he approves). [[MEDIA: playpause|next|prev|volup|voldown|mute]]. "
-             "[[TIME]] [[SYSINFO]] (time, CPU, RAM, GPU, the window he is in). [[TWITCH: channel]] reads live chat for 8 s. "
+             "clipboard. [[OPEN: app, folder or url]]. [[CLOSE: app]] (he approves; really ends it, you get the result).  [[MEDIA: playpause|next|prev|volup|voldown|mute]]. "
+             "[[TIME]] [[SYSINFO]] (time, CPU, RAM, GPU, the window he is in). [[PROCS]] running apps with exact names and RAM. [[RUN: sandbox\\name.py]] runs a Python file you wrote (he approves). [[TWITCH: channel]] reads live chat for 8 s. "
              "[[DISCORD: channel id]] last messages. [[PY]]\ncode\n[[/PY]] runs a Python script (he approves it; never write "
              "malware or hacking tools). PC control, each action needs his approval: [[SCREEN]] look at the screen, [[CLICK: x,y]] "
              "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: ctrl+c]] "
@@ -737,7 +781,7 @@ TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs i
              "once it worked, [[SPOT: name]] clicks a saved spot again, [[SPOTS]] lists them "
              "[[HOLD: w, 2]] (key down for seconds), and [[PLAY: goal]] to take over and play a game or do any task that needs more than one or two actions on his screen "
              "(it runs by itself after one approval, so use it instead of asking him to say continue). After control actions you "
-             "get a fresh screenshot, so chain several actions in one reply. Only use tools when they help or he asks. Windows tips: Task Manager is [[KEY: ctrl+shift+esc]]; first check what is already open (the open windows are listed for you, or use [[WINDOWS]]) and switch to it with [[FOCUS: name]], e.g. [[FOCUS: discord]]; only launch an app that is not open, with [[KEY: win]], [[TYPE: its name]], [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him. Use keyboard shortcuts when you know them (Discord: ctrl+k opens the quick switcher, type a name, then enter). Before you TYPE or press enter, check the focused window is the right app and click the right text box first; never type into the wrong window.\n")
+             "get a fresh screenshot, so chain several actions in one reply. Only use tools when they help or he asks. Windows tips: to close or end an app use [[CLOSE: name]] (it force-closes and tells you if it worked; [[PROCS]] lists exact names), never Task Manager, and only say it is closed if the result says so; first check what is already open (the open windows are listed for you, or use [[WINDOWS]]) and switch to it with [[FOCUS: name]], e.g. [[FOCUS: discord]]; only launch an app that is not open, with [[KEY: win]], [[TYPE: its name]], [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him. Use keyboard shortcuts when you know them (Discord: ctrl+k opens the quick switcher, type a name, then enter). Before you TYPE or press enter, check the focused window is the right app and click the right text box first; never type into the wrong window.\n")
 
 
 def tools_doc():
@@ -1286,16 +1330,58 @@ def tool_open(t):
     return "Tried to open %s (nothing happens if it isn't installed under that name)." % t
 
 
+def _norm(n):
+    return re.sub(r"[^a-z0-9]", "", _pname(n))
+
+
+def _proc_match(query):
+    q = _norm(query)
+    ok = [n for n in _running_names() if n not in NO_CLOSE_NAMES and q]
+    for hit in (lambda n: _norm(n) == q, lambda n: _norm(n).startswith(q),
+                lambda n: q in _norm(n) or (len(_norm(n)) > 3 and _norm(n) in q)):
+        found = sorted(n for n in ok if hit(n))
+        if found:
+            return found
+    return []
+
+
+def tool_procs():
+    use = {}
+    for p in psutil.process_iter(["name", "memory_info"]):
+        n, mi = _pname(p.info.get("name")), p.info.get("memory_info")
+        if n and mi and n not in NO_CLOSE_NAMES:
+            use[n] = use.get(n, 0) + mi.rss
+    top = sorted(use.items(), key=lambda x: -x[1])[:25]
+    return "Running apps (name, RAM): " + ", ".join("%s %d MB" % (n, b // 1048576) for n, b in top)
+
+
 def tool_close(name):
-    n = _pname(name)
-    if not n or n in NO_CLOSE_NAMES or n == _pname(os.path.basename(sys.executable)):
+    me = _pname(os.path.basename(sys.executable))
+    if _pname(name) in NO_CLOSE_NAMES or _norm(name) == _norm(me):
         return "Can't close that."
-    if n not in _running_names():
-        return "%s isn't running." % name
-    if int(CFG.get("approve_close", 1)) and not ask_action("She wants to close " + name, "Unsaved work in it can be lost.", key="approve_close"):
+    hits = [n for n in _proc_match(name) if n != me]
+    if not hits:
+        return "No running app matches '%s'. Use [[PROCS]] to see the exact names." % name
+    if len(hits) > 1:
+        return "More than one match (%s). Ask him which one, or use the exact name." % ", ".join(hits[:8])
+    n = hits[0]
+    if int(CFG.get("approve_close", 1)) and not ask_action("She wants to close " + n, "Unsaved work in it can be lost.", key="approve_close"):
         return "He said no."
-    subprocess.run(["taskkill", "/im", n + ".exe"], capture_output=True, creationflags=NOWIN)
-    return "Asked %s to close." % name
+
+    def gone(secs):
+        for _ in range(int(secs * 4)):
+            if n not in _running_names():
+                return True
+            time.sleep(0.25)
+        return n not in _running_names()
+
+    subprocess.run(["taskkill", "/im", n + ".exe"], capture_output=True, creationflags=NOWIN)  # polite first
+    if gone(3):
+        return "Closed %s." % n
+    subprocess.run(["taskkill", "/f", "/t", "/im", n + ".exe"], capture_output=True, creationflags=NOWIN)  # then force
+    if gone(3):
+        return "Force closed %s." % n
+    return "%s is still running. Windows would not end it (it may need admin rights). Tell him honestly." % n
 
 
 MEDIA_KEYS = {"playpause": 0xB3, "play": 0xB3, "pause": 0xB3, "next": 0xB0, "prev": 0xB1, "previous": 0xB1,
@@ -1535,9 +1621,39 @@ def tool_py(code):
     try:
         r = subprocess.run([exe, "-I", f], cwd=d, capture_output=True, text=True, timeout=20, creationflags=NOWIN)
     except subprocess.TimeoutExpired:
-        return "Timed out after 20 seconds."
+        return "FAILED: timed out after 20 seconds."
     out = (r.stdout + ("\n[errors]\n" + r.stderr if r.stderr.strip() else "")).strip()[-3000:]
+    if r.returncode:
+        return "FAILED (exit code %d):\n%s" % (r.returncode, out)
     return out or "(no output, exit code %d)" % r.returncode
+
+
+def tool_run(arg):
+    """Run a .py file she saved in her sandbox folder; report crashes, or that it is still running (a window)."""
+    exe = _pyexe()
+    if not exe:
+        return "No Python is installed on this PC, so scripts can't run (he can install it from python.org)."
+    d = os.path.join(DATA, "sandbox")
+    x = arg.strip().strip("\"'").replace("/", os.sep)
+    x = re.sub(r"^(@her[\\/]*)?(sandbox[\\/]+)?", "", x, flags=re.I)
+    p = os.path.abspath(os.path.join(d, x))
+    if not _inside(p, d) or not p.lower().endswith(".py") or not os.path.isfile(p):
+        return "FAILED: no such Python file in your sandbox folder. Write it first with [[WRITE: sandbox\\name.py]]."
+    if int(CFG.get("approve_python", 1)) and not ask_action("She wants to run " + os.path.basename(p), read(p)[:1200], key="approve_python"):
+        return "He said no."
+    log = os.path.join(d, "_run.log")
+    with open(log, "wb") as lf:
+        pr = subprocess.Popen([exe, "-X", "utf8", p], cwd=d, stdout=lf, stderr=subprocess.STDOUT, creationflags=NOWIN)
+        try:
+            rc = pr.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            rc = None
+    out = read(log)[-3000:].strip()
+    if rc is None:
+        return "Still running after 8 seconds (a window or loop is probably open and working, so it started fine). Output so far:\n" + out
+    if rc:
+        return "FAILED (exit code %d):\n%s" % (rc, out)
+    return out or "(finished, no output)"
 
 
 def tool_twitch(ch):
@@ -1623,7 +1739,7 @@ def play_loop(goal):
             thought = re.sub(r"\s+", " ", TOOL_RE.sub("", re.sub(r"\[\[\s*DONE.*?\]\]", "", txt, flags=re.S | re.I))).strip()
             if thought:
                 js("onSys(%s)" % json.dumps("\U0001F3AE " + thought[:140]))
-            okn = CONTROL | {"WAIT", "ELEMENTS", "SPOTS", "SAVESPOT", "FORGETSPOT", "WINDOWS"}
+            okn = CONTROL | {"CLOSE", "PROCS", "WAIT", "ELEMENTS", "SPOTS", "SAVESPOT", "FORGETSPOT", "WINDOWS"}
             acts = [(n, a) for n, a in TOOL_RE.findall(txt) if n.upper() in okn][:4]
             notes = ""
             for name, arg in acts:
@@ -1898,12 +2014,16 @@ def tool_exec(name, arg):
             return tool_open(a)
         if n == "CLOSE":
             return tool_close(a)
+        if n == "RUN":
+            return tool_run(a)
         if n == "MEDIA":
             return tool_media(a)
         if n == "TIME":
             return datetime.now().strftime("%A %d %B %Y, %H:%M")
         if n == "SYSINFO":
             return tool_sysinfo()
+        if n == "PROCS":
+            return tool_procs()
         if n == "SCREEN":
             if not ctl_ok("Take a screenshot to look at the screen"):
                 return "He didn't allow that."
@@ -1950,7 +2070,7 @@ def worker(model, user_text, imgs=None, auto=False):
         elif imgs and hist:
             hist = hist[:-1] + [dict(hist[-1], images=imgs)]
         sysmsg = build_system("" if auto else user_text)
-        lim, full = 3, ""
+        lim, full, fixes = 3, "", 0
         for step in range(13):
             if S.get("stop") or (auto and S.get("epoch", 0) != ep):
                 break
@@ -2013,6 +2133,11 @@ def worker(model, user_text, imgs=None, auto=False):
             for code in pys[:1]:
                 js("onSys(%s)" % json.dumps("She wants to run a Python script"))
                 res.append("PY:\n" + tool_py(code))
+            if fixes < 5 and any(x.startswith("FAILED") or "FAILED" in x[:300] for x in res):
+                fixes += 1
+                lim = max(lim, step + 2)
+                res.append("[It did not work. Read the error above, fix the file or script (write the complete file again) and run it again. "
+                           "Attempt %d of 5. If you can't fix it, tell him honestly.]" % fixes)
             timgs = TOOL_IMGS[:]
             del TOOL_IMGS[:]
             hist = hist + [{"role": "assistant", "content": full},
@@ -2037,6 +2162,13 @@ def worker(model, user_text, imgs=None, auto=False):
         return
     clean = re.sub(r"\[\[\s*quiet\s*\]\]", "", clean, flags=re.I).strip()
     saved = [save_memory(n, t) for n, t in SAVE_RE.findall(full)]
+    if not auto and not saved:  # he asked her to remember and she forgot the tag: the app does it
+        m = REMEMBER_RE.search(user_text or "")
+        fact = m.group(1).strip() if m else ""
+        if fact and not fact.endswith("?") and not re.match(r"(to|what|when|where|who|how|why|if|me)\b", fact, re.I):
+            saved = [save_memory("core", "He told you: " + fact)]
+    for n, t in SAVE_RE.findall(full) or ([("core", fact)] if saved and not SAVE_RE.search(full) else []):
+        js("onSys(%s)" % json.dumps("Saved to memory (%s): %s" % (clean_name(n), t.strip()[:160])))
     if auto:
         S["msgs"].append({"role": "user", "content": "(you glanced at his screen)" if imgs
                           else "(you decided to say something on your own)"})
@@ -3056,14 +3188,16 @@ const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;
  if(k==='bot'&&SP.idle){const r=document.createElement('div');r.className='brow';const i=document.createElement('img');i.className='mav';i.src=SP.idle;r.append(i,d);$('#log').appendChild(r)}
  else $('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
+const workStatus=s=>{const i=Math.max(s.lastIndexOf('[[WRITE'),s.lastIndexOf('[[APPEND'),s.lastIndexOf('[[PY'));if(i<0||/\[\[\s*\/\s*(WRITE|APPEND|PY)/i.test(s.slice(i)))return '';
+ const m=s.slice(i).match(/^\[\[\s*(WRITE|APPEND)\s*:\s*([^\]]+)\]\]/i);const n=(s.slice(i).match(/\n/g)||[]).length;return '\n\u270D '+(m?'Writing '+m[2].split(/[\\/]/).pop().trim():'Writing a script')+'... '+n+' lines'};
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=()=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace()};
 window.onSys=t=>add('sys',t);
 window.askEdit=async(id,path,diff,isNew)=>{const ok=await ask(isNew?'She wants to create a file':'She wants to edit a file','<b>'+esc(path)+'</b><pre style="max-height:260px;overflow:auto;white-space:pre-wrap;font-size:12px;margin-top:8px;text-align:left">'+esc(diff)+'</pre>',{ok:'Allow'});A().edit_answer(id,!!ok)};
-window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw);scroll()};
+window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw)+workStatus(raw);scroll()};
 window.onDone=p=>{mood=p.mood||'';if(!botEl)return;{const i=botEl.previousSibling;if(i&&i.classList&&i.classList.contains('mav'))i.src=SP[mood]||SP.idle};if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved → '+f));
  if(CFG.ui.stats&&p.tps)add('sys',p.tps.toFixed(1)+' tokens/s');busy=false;setTimeout(setFace,400)};
 window.onErr=e=>{busy=false;setFace();if(!botEl)return;botEl.classList.remove('typing');botEl.textContent='⚠ '+e};
@@ -3224,7 +3358,9 @@ let CFG={ui:{}},raw='',botEl=null,busy=false,opened=false,idleT=0;
 //SHARED//
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
 function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.textContent=t;$('#log').appendChild(d);scroll();return d}
-const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
+const workStatus=s=>{const i=Math.max(s.lastIndexOf('[[WRITE'),s.lastIndexOf('[[APPEND'),s.lastIndexOf('[[PY'));if(i<0||/\[\[\s*\/\s*(WRITE|APPEND|PY)/i.test(s.slice(i)))return '';
+ const m=s.slice(i).match(/^\[\[\s*(WRITE|APPEND)\s*:\s*([^\]]+)\]\]/i);const n=(s.slice(i).match(/\n/g)||[]).length;return '\n\u270D '+(m?'Writing '+m[2].split(/[\\/]/).pop().trim():'Writing a script')+'... '+n+' lines'};
+const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
 function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if($('#micbar'))return armClose();if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
 async function openPanel(){if(opened)return;opened=true;$('#av').classList.remove('unread');await A().mini_open(true);requestAnimationFrame(()=>document.body.classList.add('open'));setTimeout(scroll,60);armClose()}
 function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
@@ -3233,7 +3369,7 @@ function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!
 window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
 window.onBotStart=auto=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();if(auto===true)openPanel()};
 window.onSys=t=>add('sys',t);
-window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw);scroll()};
+window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw)+workStatus(raw);scroll()};
 window.onDone=p=>{mood=p.mood||'';if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};if(botEl){botEl.classList.remove('typing');botEl.textContent=p.text;if(!p.text)botEl.remove()}
  busy=false;setTimeout(setFace,400);if(!opened)$('#av').classList.add('unread');armClose()};
 window.onErr=e=>{busy=false;setFace();if(!botEl)return;botEl.classList.remove('typing');botEl.textContent='⚠ '+e};
