@@ -78,7 +78,7 @@ Rules: (anything you must always / never do)"""
 DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
             "quiet": False, "voice_on": True, "voice": "af_aoede", "voice_speed": 1.0, "mic_device": "", "mic_key": "rctrl", "talk_every_min": 8, "screen_every_s": 30,
             "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
-            "approve_input": 1, "approve_close": 1, "approve_python": 1, "play_max_steps": 60, "discord_token": "",
+            "approve_input": 1, "approve_close": 1, "approve_python": 1, "approve_screen": 1, "play_max_steps": 60, "discord_token": "",
             "repo": DEFAULT_REPO,
             "ui": {"theme": "silk", "a": "#a78bfa", "a2": "#f472b6", "blur": 24,
                    "glow": True, "compact": False, "stats": True}}
@@ -522,10 +522,14 @@ def build_system(user_text):
             "the app runs the lookup, shows him what you opened, and gives you the result so you can answer. Never mention the tags.\n"
             "To create or edit a file write [[WRITE: path]]\nthe complete new file text\n[[/WRITE]] (replaces the file) or "
             "[[APPEND: path]]\ntext to add\n[[/APPEND]]. Inside your own folder it applies right away (an old copy is kept); anywhere else he has to approve it first. "
-            "You can't write .exe .bat .ps1 files. To make a small app: WRITE the complete file into sandbox\\name.py (Python, standard library only) or \"\n            \"sandbox\\name.html (one self-contained file, no external links). For Python also write [[RUN: sandbox\\name.py]] in the same reply; HTML opens by itself in a preview window. \"\n            \"You get back any crash or script error, so fix the file and run it again, up to 5 times. Keep apps small. Never say it works unless the result says so. To rewrite your own personality write [[PERSONA]]\nthe complete new personality text\n[[/PERSONA]] "
+            "You can't write .exe .bat .ps1 files. To make a small app: WRITE the complete file into sandbox\\name.py (Python, standard library only) or \"\n            \"sandbox\\name.html (one self-contained file, no external links). For Python also write [[RUN: sandbox\\name.py]] in the same reply; HTML opens by itself in a preview window. \"\n            \"You get back any crash or script error, so fix the file and run it again, up to 5 times. Keep apps small. Never say it works unless the result says so. After writing code ALWAYS run or open it before telling him it works. "
+            "If a result shows an error, say plainly what went wrong (own the mistake, no excuses), then fix it. Never invent output, errors, file contents or what a screen shows; "
+            "if you did not check something, say you did not. To see how a window looks, use [[SCREEN]]. To rewrite your own personality write [[PERSONA]]\nthe complete new personality text\n[[/PERSONA]] "
             "(it replaces the current one, so include everything you want to keep; he can undo it). Only do this when he asks or you really need to.\n"
             + ("\n# Screen\nScreen sharing is ON: a screenshot of his screen is attached to his messages, and you glance at it on your own now and then. "
-               "So yes, you can see his screen. Describe what you actually see in it.\n" if S.get("screen") else "")
+               "So yes, you can see his screen. Describe what you actually see in it.\n" if S.get("screen") else
+               "\n# Screen\nScreen sharing is OFF: you can NOT see his screen, and you must never pretend you can or guess what is on it. "
+               "If looking would really help, write [[SCREEN]] and he gets asked first (he can say no).\n")
             + tools_doc() + f"Existing memory files: {', '.join(files)}\n\n## core\n"
             + read(os.path.join(MEM_DIR, "core.md"))[-3000:]
             + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else "")
@@ -1085,7 +1089,8 @@ def ask_action(title, detail, trust=False, key=""):
         notice("Control allowed for 5 minutes. Type /stop or hold F12 to take it back.")
     if m == "always" and key:
         CFG[key] = 0
-        TRUST[0] = time.time() + 300
+        if key == "approve_input":
+            TRUST[0] = time.time() + 300
         write(CFG_FILE, json.dumps(CFG, indent=2))
         notice("Always allowed. You can turn the question back on in Settings.")
     return m in ("once", "trust", "always")
@@ -2025,8 +2030,11 @@ def tool_exec(name, arg):
         if n == "PROCS":
             return tool_procs()
         if n == "SCREEN":
-            if not ctl_ok("Take a screenshot to look at the screen"):
+            if _f12() or S.get("stop"):
                 return "He didn't allow that."
+            if int(CFG.get("approve_screen", 1)) and time.time() >= TRUST[0] and not S.get("playing") and not ask_action(
+                    "She wants to look at your screen", "One screenshot of your whole screen, only now.", key="approve_screen"):
+                return "He said no, so you can't see his screen. Don't guess what is on it."
             TOOL_IMGS.append(shot_b64())
             return "Screenshot attached (%dx%d pixels; give click coordinates in that space). Open windows: %s.%s" % (SHOT["iw"], SHOT["ih"], windows_text(), spots_text())
         if n == "WAIT":
@@ -2133,11 +2141,14 @@ def worker(model, user_text, imgs=None, auto=False):
             for code in pys[:1]:
                 js("onSys(%s)" % json.dumps("She wants to run a Python script"))
                 res.append("PY:\n" + tool_py(code))
-            if fixes < 5 and any(x.startswith("FAILED") or "FAILED" in x[:300] for x in res):
-                fixes += 1
-                lim = max(lim, step + 2)
-                res.append("[It did not work. Read the error above, fix the file or script (write the complete file again) and run it again. "
-                           "Attempt %d of 5. If you can't fix it, tell him honestly.]" % fixes)
+            if any(x.startswith("FAILED") or "FAILED" in x[:300] for x in res):
+                if fixes < 5:
+                    fixes += 1
+                    lim = max(lim, step + 2)
+                    res.append("[It did not work. Read the error above, say in one short line what you got wrong, fix the file or script (write the complete file again) "
+                               "and run it again. Attempt %d of 5.]" % fixes)
+                else:
+                    res.append("[Still failing after 5 tries. Stop. Tell him plainly it does not work yet and quote the real error. Do not claim it works.]")
             timgs = TOOL_IMGS[:]
             del TOOL_IMGS[:]
             hist = hist + [{"role": "assistant", "content": full},
@@ -3166,7 +3177,7 @@ const NAV=[['chat','Chat','<path d="M21 12a8 8 0 0 1-11.6 7.1L3 21l1.9-6.2A8 8 0
 ['mon','Monitor','<path d="M3 12h4l3-8 4 16 3-8h4"/>'],
 ['cus','Customize','<path d="M4 6h8M18 6h2M4 12h2M12 12h8M4 18h10M20 18h0"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'],
 ['set','Settings','<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>']];
-const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['unload_apps','Unload her when these programs run (names, comma separated)'],['unload_fullscreen','Unload for fullscreen games (1 = on, 0 = off)'],['approve_input','Ask before she controls mouse and keyboard (1 = ask, 0 = never ask)'],['approve_close','Ask before she closes a program (1 = ask, 0 = never ask)'],['approve_python','Ask before she runs Python scripts (1 = ask, 0 = never ask)'],['play_max_steps','Max steps when she plays (one screenshot each)'],['discord_token','Discord bot token (to read Discord channels)'],['repo','GitHub repo for updates']];
+const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['unload_apps','Unload her when these programs run (names, comma separated)'],['unload_fullscreen','Unload for fullscreen games (1 = on, 0 = off)'],['approve_input','Ask before she controls mouse and keyboard (1 = ask, 0 = never ask)'],['approve_close','Ask before she closes a program (1 = ask, 0 = never ask)'],['approve_python','Ask before she runs Python scripts (1 = ask, 0 = never ask)'],['approve_screen','Ask before she looks at your screen (1 = ask, 0 = never ask)'],['play_max_steps','Max steps when she plays (one screenshot each)'],['discord_token','Discord bot token (to read Discord channels)'],['repo','GitHub repo for updates']];
 const STR=['repo','unload_apps','discord_token'];
 let CFG={},raw='',botEl=null,busy=false,memCur=null;
 //FACE//
