@@ -75,7 +75,7 @@ DEFAULT_PERSONALITY = """You are a companion AI running locally on the user's PC
 Personality: (tone, humor, how you talk, how you treat the user)
 Rules: (anything you must always / never do)"""
 
-DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 4096, "temperature": 0.8, "history_msgs": 20,
+DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 8192, "temperature": 0.8, "history_msgs": 20,
             "quiet": False, "voice_on": True, "voice": "af_aoede", "voice_speed": 1.0, "mic_device": "", "mic_key": "rctrl", "talk_every_min": 8, "screen_every_s": 30,
             "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
             "approve_input": 1, "approve_close": 1, "approve_python": 1, "approve_screen": 1, "play_max_steps": 60, "discord_token": "",
@@ -106,6 +106,11 @@ except ValueError:
     _c = {}
 CFG = {**DEFAULTS, **_c}
 CFG["ui"] = {**DEFAULTS["ui"], **(_c.get("ui") or {})}
+if not CFG.get("_ctx8k"):  # one-time: her instructions outgrew 4096, replies were cut off mid-sentence
+    CFG["_ctx8k"] = 1
+    if int(CFG.get("num_ctx") or 0) < 8192:
+        CFG["num_ctx"] = 8192
+    write(CFG_FILE, json.dumps(CFG, indent=2))
 if not CFG.get("_s30"):  # one-time: glance every 30 s instead of the old 60
     CFG["_s30"] = 1
     if int(CFG.get("screen_every_s") or 60) == 60:
@@ -522,7 +527,9 @@ def build_system(user_text):
             "the app runs the lookup, shows him what you opened, and gives you the result so you can answer. Never mention the tags.\n"
             "To create or edit a file write [[WRITE: path]]\nthe complete new file text\n[[/WRITE]] (replaces the file) or "
             "[[APPEND: path]]\ntext to add\n[[/APPEND]]. Inside your own folder it applies right away (an old copy is kept); anywhere else he has to approve it first. "
-            "You can't write .exe .bat .ps1 files. To make a small app: WRITE the complete file into sandbox\\name.py (Python, standard library only) or \"\n            \"sandbox\\name.html (one self-contained file, no external links). For Python also write [[RUN: sandbox\\name.py]] in the same reply; HTML opens by itself in a preview window. \"\n            \"You get back any crash or script error, so fix the file and run it again, up to 5 times. Keep apps small. Never say it works unless the result says so. After writing code ALWAYS run or open it before telling him it works. "
+            "You can't write .exe .bat .ps1 files. To make a small app: WRITE the complete file into sandbox\\name.py (Python, standard library only) or \"\n            \"sandbox\\name.html (one self-contained file, no external links). For Python also write [[RUN: sandbox\\name.py]] in the same reply; HTML opens by itself in a preview window. \"\n            \"You get back any crash or script error, so fix the file and run it again, up to 5 times. Keep apps small. "
+            "Your apps are saved in " + os.path.join(DATA, "sandbox") + ". To open one for him use [[OPEN: full path]]. "
+            "Never say it works unless the result says so. After writing code ALWAYS run or open it before telling him it works. "
             "If a result shows an error, say plainly what went wrong (own the mistake, no excuses), then fix it. Never invent output, errors, file contents or what a screen shows; "
             "if you did not check something, say you did not. To see how a window looks, use [[SCREEN]]. To rewrite your own personality write [[PERSONA]]\nthe complete new personality text\n[[/PERSONA]] "
             "(it replaces the current one, so include everything you want to keep; he can undo it). Only do this when he asks or you really need to.\n"
@@ -2102,7 +2109,10 @@ def worker(model, user_text, imgs=None, auto=False):
                             js("onTok(%s)" % json.dumps(buf))
                             buf, t0 = "", time.time()
                     if j.get("done") and j.get("eval_count") and j.get("eval_duration"):
-                        S["tps"] = j["eval_count"] / (j["eval_duration"] / 1e9)
+                        tps = j["eval_count"] / (j["eval_duration"] / 1e9)
+                        S["tps"] = tps if tps < 500 else S["tps"]
+                    if j.get("done") and j.get("done_reason") == "length" and not auto:
+                        js("onSys('Her reply was cut off because the context is full. Press Clear, or raise Context length in Settings (8192 or more).')")
             if buf and not auto:
                 js("onTok(%s)" % json.dumps(buf))
             if S.get("stop") or (auto and S.get("epoch", 0) != ep):
