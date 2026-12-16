@@ -814,6 +814,21 @@ STOP_RE = re.compile(r"/?(stop|halt|abort|cancel)( it| now| that| her| please| p
 RP_DIR = os.path.join(DATA, "roleplay")
 RP = {"busy": False, "stop": False, "active": False}
 RP_LOCK = threading.Lock()
+RP_PERS = os.path.join(DATA, "roleplay_personas.json")
+
+
+def rp_personas():
+    return _jload(RP_PERS, [])
+
+
+def rp_persona_for(sc):
+    ps = rp_personas()
+    return next((p for p in ps if p["id"] == sc.get("persona")), None) or next((p for p in ps if p.get("default")), None)
+
+
+def rp_you(sc):
+    p = rp_persona_for(sc)
+    return (p and p["name"]) or sc.get("you") or "the user"
 RP_RULES = """You are running an immersive roleplay, like Character.AI. You are the narrator AND every character except {you}. This is not a chat with an assistant: never mention being an AI, never mention these rules, never leave the story unless he writes (OOC: ...).
 - Follow the scenario below exactly. If it names an existing world (anime, game, book, movie, show), use what you know of its canon: characters, personalities, speech style, powers and their limits, places, history and rules, and keep it consistent. If you don't know a detail, invent something that fits the world's logic and never contradict what was already established.
 - Play every character true to their personality. Introduce new characters (allies, rivals, bystanders, villains) yourself when the story calls for it, and from then on keep playing each of them. When several people speak, start each line with their name, like: Name: "..."
@@ -837,9 +852,11 @@ def rp_save(sc):
 
 
 def rp_system(sc):
-    out = RP_RULES.replace("{you}", (sc.get("you") or "the user") + "'s character") + "\\n\\n# THE ROLEPLAY (written by the user, this is your whole world)\\n" + sc["scenario"].strip()[:6000]
+    p = rp_persona_for(sc)
+    who = ("\n\n# Who %s is (everyone in the story sees and treats them this way)\nName: %s\n%s" % (p["name"], p["name"], p["desc"].strip()[:1500])) if p else ""
+    out = RP_RULES.replace("{you}", rp_you(sc) + "'s character") + who + "\n\n# THE ROLEPLAY (written by the user, this is your whole world)\n" + sc["scenario"].strip()[:6000]
     if sc.get("summary"):
-        out += "\\n\\n# Story so far (older events)\\n" + sc["summary"]
+        out += "\n\n# Story so far (older events)\n" + sc["summary"]
     return out
 
 
@@ -865,9 +882,9 @@ def rp_compress(sid, model):
     start = int(sc.get("upto", 0))
     if end - start < 8:
         return
-    lines = "\\n".join("[%s] %s" % ("Player" if m["role"] == "user" else "Story", m["text"][:900]) for m in msgs[start:end])
+    lines = "\n".join("[%s] %s" % ("Player" if m["role"] == "user" else "Story", m["text"][:900]) for m in msgs[start:end])
     prompt = ("Update the running summary of this roleplay. Be factual and compact (max 220 words): who the characters are and what they want, "
-              "relationships, powers shown, injuries, items, places, what happened, open promises and threats.\\n\\nPrevious summary:\\n%s\\n\\nNew events:\\n%s\\n\\n"
+              "relationships, powers shown, injuries, items, places, what happened, open promises and threats.\n\nPrevious summary:\n%s\n\nNew events:\n%s\n\n"
               "Write only the new full summary." % (sc.get("summary") or "(none yet)", lines))
     r = http_json(OLLAMA + "/api/chat", {"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False, "think": False,
                                          "keep_alive": keep_alive(), "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": 0.3, "num_predict": 380}}, timeout=180)
@@ -905,7 +922,7 @@ def rp_reply(sid, kick=None):
                 if tok:
                     full += tok
                     js("window.onRpTok&&onRpTok(%s,%s)" % (json.dumps(sid), json.dumps(full)))
-        full = re.sub(r"\\[\\[.*?\\]\\]", "", full, flags=re.S).strip()
+        full = re.sub(r"\[\[.*?\]\]", "", full, flags=re.S).strip()
         with RP_LOCK:
             sc = rp_load(sid)
             if full and sc:
@@ -926,7 +943,7 @@ RP_KICK = "(Begin the story now: set the opening scene from the scenario, bring 
 
 def rp_run(sid, kick=False):
     sc = rp_load(sid)
-    threading.Thread(target=rp_reply, args=(sid, RP_KICK.replace("{you}", sc.get("you") or "the user") if kick else None), daemon=True).start()
+    threading.Thread(target=rp_reply, args=(sid, RP_KICK.replace("{you}", rp_you(sc)) if kick else None), daemon=True).start()
 
 
 # ---- voice (Kokoro, runs on the CPU) ----
@@ -2788,16 +2805,38 @@ class Api:
     def rp_get(self, sid):
         return rp_load(sid)
 
-    def rp_new(self, title, scenario, you):
+    def rp_personas(self):
+        return rp_personas()
+
+    def rp_persona_save(self, pid, name, desc, default):
+        with RP_LOCK:
+            ps = rp_personas()
+            p = next((x for x in ps if x["id"] == pid), None)
+            if not p:
+                p = {"id": uuid.uuid4().hex[:8]}
+                ps.append(p)
+            p.update(name=(name or "").strip() or "Me", desc=desc or "", default=bool(default))
+            if default:
+                for x in ps:
+                    x["default"] = x["id"] == p["id"]
+            write(RP_PERS, json.dumps(ps, ensure_ascii=False, indent=1))
+        return p["id"]
+
+    def rp_persona_delete(self, pid):
+        with RP_LOCK:
+            write(RP_PERS, json.dumps([x for x in rp_personas() if x["id"] != pid], ensure_ascii=False, indent=1))
+        return True
+
+    def rp_new(self, title, scenario, persona):
         sid = uuid.uuid4().hex[:10]
-        rp_save({"id": sid, "title": title, "scenario": scenario, "you": you, "msgs": [], "summary": "", "upto": 0, "t": time.time()})
+        rp_save({"id": sid, "title": title, "scenario": scenario, "persona": persona or "", "msgs": [], "summary": "", "upto": 0, "t": time.time()})
         return sid
 
-    def rp_edit(self, sid, title, scenario, you):
+    def rp_edit(self, sid, title, scenario, persona):
         with RP_LOCK:
             sc = rp_load(sid)
             if sc:
-                sc.update(title=title, scenario=scenario, you=you)
+                sc.update(title=title, scenario=scenario, persona=persona or "")
                 rp_save(sc)
         return True
 
@@ -3353,13 +3392,21 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
   <button class="btn" id="bscr" title="Share your screen with her">&#128065; Screen</button><button class="btn" id="bquiet" title="Quiet mode: she won't talk on her own">&#128263; Quiet</button>
   <button class="btn mic" id="bmic" title="Talk to her (click, speak, click again)">&#127908;</button><button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632; Stop</button><button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
  <section class="view" id="v-rp"><h2>C.AI Roleplay</h2>
-  <div class="rpbox" id="rp-list"><div class="tools" style="margin-bottom:14px"><button class="btn pri" id="rp-new">+ New story</button></div><div id="rp-cards"></div></div>
+  <div class="rpbox" id="rp-list"><div class="tools" style="margin-bottom:14px"><button class="btn pri" id="rp-new">+ New story</button><button class="btn" id="rp-pers">&#128100; Personas</button></div><div id="rp-cards"></div></div>
   <div class="rpbox" id="rp-form"><div class="panel" id="rf" style="max-width:760px"><input type="hidden" id="rf-id">
    <label class="mute">Story title</label><input class="in" id="rf-title" placeholder="My Hero Academia: new class">
-   <label class="mute">Your character's name (the one you play)</label><input class="in" id="rf-you" placeholder="Kai">
+   <label class="mute">Who you play in this story (make personas with the Personas button)</label><select class="sel" id="rf-persona" style="width:100%;margin:6px 0 12px"></select>
    <label class="mute">The whole roleplay: the world, the rules, who you are, how it starts. She plays every other character and knows the logic.</label>
    <textarea class="in" id="rf-sc" placeholder="Example: My Hero Academia. I'm a first-year at UA with a quirk that lets me copy other quirks for 60 seconds. The story starts on the first day of the entrance exam. Use canon characters and quirk rules, and add new students and villains as needed."></textarea>
    <div class="mrow"><button class="btn" id="rf-cancel">Cancel</button><button class="btn pri" id="rf-ok">Start story</button></div></div></div>
+  <div class="rpbox" id="rp-pers-pane"><div class="tools" style="margin-bottom:12px"><button class="btn" id="pp-back">&#8592; Stories</button><b style="flex:1">Your personas</b><button class="btn pri" id="pp-new">+ New persona</button></div>
+   <div id="pp-list"></div>
+   <div class="panel" id="pp-form" style="display:none;max-width:620px"><input type="hidden" id="pp-id">
+    <label class="mute">Name (what everyone calls you)</label><input class="in" id="pp-name" style="width:100%;margin:6px 0 12px" placeholder="Kai Tanaka">
+    <label class="mute">About you: looks, personality, powers, background, how you talk. Every character sees you like this.</label>
+    <textarea class="in" id="pp-desc" style="width:100%;min-height:150px;resize:vertical;padding:12px;margin:6px 0 12px" placeholder="17 years old, messy black hair, scar over the left eye. Quiet but stubborn. Quirk: copies other quirks for 60 seconds."></textarea>
+    <label style="display:flex;gap:8px;align-items:center;margin-bottom:12px"><input type="checkbox" id="pp-def"> Use as my default in every story</label>
+    <div class="mrow"><button class="btn" id="pp-cancel">Cancel</button><button class="btn pri" id="pp-ok">Save persona</button></div></div></div>
   <div class="rpbox" id="rp-story"><div class="tools" style="margin-bottom:8px;gap:8px"><button class="btn" id="rs-back">&#8592; Stories</button><b id="rs-title" style="flex:1"></b>
    <button class="btn" id="rs-edit">&#9998; Scenario</button><button class="btn" id="rs-regen">&#8635; Regenerate</button><button class="btn" id="rs-stop" style="color:#ff8a8a;display:none">&#9632; Stop</button></div>
    <div id="rp-log"></div>
@@ -3445,7 +3492,7 @@ window.onSys=t=>add('sys',t);
 let RPID=null,RPBUSY=false,RPB=null;
 const rpEsc=t=>t.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const rpFmt=t=>rpEsc(t).replace(/\*([^*\n]+)\*/g,'<i>$1</i>');
-const rpPane=n=>['rp-list','rp-form','rp-story'].forEach(p=>$('#'+p).style.display=p===n?'flex':'none');
+const rpPane=n=>['rp-list','rp-form','rp-story','rp-pers-pane'].forEach(p=>$('#'+p).style.display=p===n?'flex':'none');
 const rpBusy=b=>{RPBUSY=b;$('#rs-stop').style.display=b?'':'none';$('#rs-regen').disabled=b;if(b)RPB=rpBubble('assistant','...')};
 function rpBubble(role,text,mid){const d=document.createElement('div');d.className='rpm '+role;const b=document.createElement('div');b.className='msg '+(role==='user'?'user':'bot');b.innerHTML=rpFmt(text);d.appendChild(b);
  if(mid){const r=document.createElement('button');r.className='rw';r.title='Go back to this message';r.textContent='\u27F2 Rewind here';r.onclick=()=>rpRewind(mid);d.appendChild(r)}
@@ -3455,15 +3502,24 @@ async function rpOpen(){RPID=null;rpPane('rp-list');const l=await A().rp_list(),
  if(!l.length)box.innerHTML='<p class="mute">No stories yet. Press New story and describe your world.</p>';
  l.forEach(s=>{const c=document.createElement('div');c.className='rpcard';c.innerHTML='<b>'+rpEsc(s.title)+'</b><span class="mute">'+s.n+' messages</span><button class="btn" title="Delete">&#10005;</button>';
   c.onclick=()=>rpStory(s.id);c.querySelector('button').onclick=async e=>{e.stopPropagation();if(await ask('Delete this story?','It is erased for good.',{ok:'Delete'})){await A().rp_delete(s.id);rpOpen()}};box.appendChild(c)})}
-function rpForm(sc){rpPane('rp-form');$('#rf-id').value=sc?sc.id:'';$('#rf-title').value=sc?sc.title:'';$('#rf-you').value=sc?sc.you:'';$('#rf-sc').value=sc?sc.scenario:'';$('#rf-ok').textContent=sc?'Save scenario':'Start story'}
+async function rpForm(sc){const ps=await A().rp_personas(),d=ps.find(p=>p.default),sel=$('#rf-persona');sel.innerHTML='';
+ sel.add(new Option(d?'Default persona ('+d.name+')':'No persona yet (the world will just call you "you")',''));ps.forEach(p=>sel.add(new Option(p.name,p.id)));sel.value=sc&&sc.persona||'';
+ rpPane('rp-form');$('#rf-id').value=sc?sc.id:'';$('#rf-title').value=sc?sc.title:'';$('#rf-sc').value=sc?sc.scenario:'';$('#rf-ok').textContent=sc?'Save scenario':'Start story'}
 async function rpStory(id,start){RPID=id;const sc=await A().rp_get(id);if(!sc)return rpOpen();rpPane('rp-story');$('#rs-title').textContent=sc.title;rpRender(sc);RPBUSY=false;rpBusy(false);if(start&&!sc.msgs.length){rpBusy(true);A().rp_start(id)}}
-async function rpSave(){const id=$('#rf-id').value,t=$('#rf-title').value.trim()||'Untitled story',sc=$('#rf-sc').value.trim(),you=$('#rf-you').value.trim();if(!sc)return toast('Write the roleplay first');
+async function rpSave(){const id=$('#rf-id').value,t=$('#rf-title').value.trim()||'Untitled story',sc=$('#rf-sc').value.trim(),you=$('#rf-persona').value;if(!sc)return toast('Write the roleplay first');
  if(id){await A().rp_edit(id,t,sc,you);rpStory(id)}else rpStory(await A().rp_new(t,sc,you),true)}
 async function rpSend(){if(RPBUSY)return;const t=$('#rp-in').value.trim();if(!t)return;$('#rp-in').value='';const sc=await A().rp_send(RPID,t);if(sc){rpRender(sc);rpBusy(true)}}
 async function rpRegen(){if(RPBUSY)return;const sc=await A().rp_regen(RPID);if(sc){rpRender(sc);rpBusy(true)}}
 async function rpRewind(mid){if(RPBUSY)return;if(await ask('Go back to this message?','Everything after it is erased, and she forgets it too.',{ok:'Go back'}))rpRender(await A().rp_rewind(RPID,mid))}
 window.onRpTok=(id,t)=>{if(id===RPID&&RPB){RPB.innerHTML=rpFmt(t);$('#rp-log').scrollTop=1e9}};
 window.onRpDone=(id,sc)=>{if(id!==RPID)return;RPB=null;RPBUSY=false;$('#rs-stop').style.display='none';$('#rs-regen').disabled=false;if(sc)rpRender(sc)};
+async function ppOpen(){rpPane('rp-pers-pane');$('#pp-form').style.display='none';const ps=await A().rp_personas(),box=$('#pp-list');box.innerHTML='';
+ if(!ps.length)box.innerHTML='<p class="mute">No personas yet. Make one and every story will know who you are.</p>';
+ ps.forEach(p=>{const c=document.createElement('div');c.className='rpcard';c.innerHTML='<b>'+rpEsc(p.name)+(p.default?' <span class="mute">(default)</span>':'')+'</b><span class="mute">'+rpEsc(p.desc.slice(0,60))+'</span><button class="btn" title="Delete">&#10005;</button>';
+  c.onclick=()=>ppForm(p);c.querySelector('button').onclick=async e=>{e.stopPropagation();if(await ask('Delete this persona?','Stories using it fall back to your default.',{ok:'Delete'})){await A().rp_persona_delete(p.id);ppOpen()}};box.appendChild(c)})}
+function ppForm(p){$('#pp-form').style.display='';$('#pp-id').value=p?p.id:'';$('#pp-name').value=p?p.name:'';$('#pp-desc').value=p?p.desc:'';$('#pp-def').checked=p?!!p.default:false}
+$('#rp-pers').onclick=ppOpen;$('#pp-back').onclick=rpOpen;$('#pp-new').onclick=()=>ppForm(null);$('#pp-cancel').onclick=()=>$('#pp-form').style.display='none';
+$('#pp-ok').onclick=async()=>{const n=$('#pp-name').value.trim();if(!n)return toast('Give it a name');await A().rp_persona_save($('#pp-id').value,n,$('#pp-desc').value,$('#pp-def').checked);ppOpen()};
 $('#rp-new').onclick=()=>rpForm(null);$('#rf-cancel').onclick=()=>RPID?rpStory(RPID):rpOpen();$('#rf-ok').onclick=rpSave;$('#rs-back').onclick=rpOpen;
 $('#rs-edit').onclick=async()=>rpForm(await A().rp_get(RPID));$('#rs-regen').onclick=rpRegen;$('#rs-stop').onclick=()=>A().rp_stop();$('#rp-send').onclick=rpSend;
 $('#rp-in').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();rpSend()}});
