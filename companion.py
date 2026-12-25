@@ -21,49 +21,59 @@ try:
 except Exception:
     Image = None
 
+import glob
+
 APP_VERSION = "0.1.0"
 DEFAULT_REPO = "MarshalI-ly/Companion"
-ASSET_NAME = "Companion.exe"
+ASSET_NAME = "MarshallAi.exe"
+APP_NAME = "Marshall Ai"
 OLLAMA = "http://localhost:11434"
 UA = {"User-Agent": "CompanionApp", "Content-Type": "application/json"}
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 FROZEN = getattr(sys, "frozen", False)
 BASE = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
-# All of her data (memory, personas, settings, sprites, icon) lives next to Companion.exe,
-# so put the exe in its own folder (e.g. a folder called Companion).
-DATA = BASE
+INSTALL_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE, "Programs", APP_NAME)
+APP_EXE = os.path.join(INSTALL_DIR, APP_NAME + ".exe")
+# All of her data lives in %APPDATA%\\MarshallAi, so deleting or reinstalling the app keeps it.
+DATA = os.path.join(os.environ.get("APPDATA") or BASE, "MarshallAi") if FROZEN else BASE
 os.makedirs(os.path.join(DATA, "sprites"), exist_ok=True)
 
 
+def _old_data():
+    """Folder that holds the data of the old Companion.exe, or None."""
+    home = os.path.expanduser("~")
+    has = lambda d: os.path.isfile(os.path.join(d, "personas.json")) and os.path.abspath(d) != os.path.abspath(DATA)
+    for d in (BASE, os.path.join(BASE, "private")):
+        if has(d):
+            return d
+    dirs = [os.path.join(home, "Documents", "Companion")]
+    for top in ("Desktop", "Downloads", "Documents", "OneDrive\\Desktop", "OneDrive\\Documents"):
+        root = os.path.join(home, top)
+        dirs += [root] + glob.glob(os.path.join(root, "*")) + glob.glob(os.path.join(root, "*", "*"))
+    return max(filter(has, dirs), key=lambda d: os.path.getmtime(os.path.join(d, "personas.json")), default=None)
+
+
 def _migrate():
-    """First start after the update: copy what used to sit next to the exe into DATA."""
-    import shutil
-    olds = [os.path.join(os.path.expanduser("~"), "Documents", "Companion"), os.path.join(BASE, "private"),
-            os.path.join(BASE, "Companion", "private"), os.path.join(BASE, "..", "private")]
-    for d in olds:
-        for n in ("memory", "tools", "sprites"):
-            src, dst = os.path.join(d, n), os.path.join(DATA, n)
-            if os.path.isdir(src) and os.path.abspath(src) != os.path.abspath(dst):
-                try:
-                    shutil.copytree(src, dst, dirs_exist_ok=True)
-                except Exception:
-                    pass
-        for n in ("personality.md", "config.json", "personas.json", "icon.png", "icon.jpg", "icon.jpeg", "icon.ico"):
-            src, dst = os.path.join(d, n), os.path.join(DATA, n)
-            if os.path.isfile(src) and not os.path.exists(dst):
-                try:
-                    shutil.copy2(src, dst)
-                except Exception:
-                    pass
+    """First start: bring over names, personas, memory, sprites and settings from the old app."""
+    src = _old_data()
+    for n in ("memory", "tools", "sprites", "sessions", "roleplay", "sandbox", "history", "voice", "personality.md",
+              "config.json", "roleplay_personas.json", "reminders.json", "ui_spots.json", "personas.json") if src else ():
+        a, b = os.path.join(src, n), os.path.join(DATA, n)
+        try:
+            if os.path.isdir(a):
+                shutil.copytree(a, b, dirs_exist_ok=True)
+            elif os.path.isfile(a) and not os.path.exists(b):
+                shutil.copy2(a, b)
+        except Exception:
+            pass
 
 
-try:
-    if not os.path.exists(os.path.join(DATA, ".migrated")):
+if FROZEN and not os.path.exists(os.path.join(DATA, "personas.json")):
+    try:
         _migrate()
-        open(os.path.join(DATA, ".migrated"), "w").close()
-except Exception:
-    pass
+    except Exception:
+        pass
 MEM_DIR, TOOLS_DIR = (os.path.join(DATA, d) for d in ("memory", "tools"))
 PERS_FILE = os.path.join(DATA, "personality.md")
 CFG_FILE = os.path.join(DATA, "config.json")
@@ -80,7 +90,7 @@ DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 8192, "temperature": 0.
             "quiet": False, "voice_on": True, "voice": "af_aoede", "voice_speed": 1.0, "mic_device": "", "mic_key": "rctrl", "talk_every_min": 8, "screen_every_s": 30,
             "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
             "approve_input": 1, "approve_close": 1, "approve_python": 1, "approve_screen": 1, "play_max_steps": 60, "discord_token": "",
-            "repo": DEFAULT_REPO,
+            "repo": DEFAULT_REPO, "app_name": "Marceline",
             "ui": {"theme": "silk", "a": "#a78bfa", "a2": "#f472b6", "blur": 24,
                    "glow": True, "compact": False, "stats": True}}
 REMEMBER_RE = re.compile(r"(?:^|[.!?,;]\s*)(?:(?:please|pls|plz|can you|could you|hey|just|also|and|ok|okay|yo|so|now|oh)\s+)*"
@@ -601,7 +611,7 @@ HIST_DIR = os.path.join(DATA, "history", "edits")
 BLOCK_RE = re.compile(r"\[\[\s*(WRITE|APPEND)\s*:\s*(.+?)\s*\]\]\n?(.*?)\[\[\s*/\s*\1\s*\]\]", re.S | re.I)
 PERSONA_RE = re.compile(r"\[\[\s*PERSONA\s*\]\]\n?(.*?)\[\[\s*/\s*PERSONA\s*\]\]", re.S | re.I)
 EDIT_WAIT = {}
-PROTECTED = ("config.json", "personas.json", ".migrated", "companion.exe", "companion_new.exe", "_update.bat", "icon_cache.ico")
+PROTECTED = ("config.json", "personas.json", ".migrated", "marshall ai.exe", "update_new.exe", "_update.bat", "icon_cache.ico")
 NO_WRITE_EXT = (".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".msi", ".scr", ".lnk", ".reg")
 
 
@@ -2504,7 +2514,7 @@ def auto_loop():
 
 
 def download(url):
-    dest = os.path.join(BASE, "Companion_new.exe")
+    dest = os.path.join(BASE, "update_new.exe")
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "CompanionApp"}),
                                     timeout=60) as r, open(dest, "wb") as f:
@@ -2545,57 +2555,13 @@ del "%~f0"
     threading.Timer(3, lambda: os._exit(0)).start()  # make sure the exe is really gone so the swap can happen
 
 
-def find_icon():
-    """Custom icon: icon.png / icon.ico next to the exe, or in ..\\private when running from source."""
-    for d in (DATA,):
-        for n in ("icon.png", "icon.jpg", "icon.jpeg", "icon.ico"):
-            f = os.path.join(d, n)
-            if os.path.isfile(f):
-                return os.path.abspath(f)
-    return ""
-
-
 def icon_assets():
-    """Returns (data-url for the in-app logo, .ico path for the window/taskbar), or ('', '').
-    Uses the Idle face sprite; falls back to icon.png."""
-    if Image is None:
-        return "", ""
-    im = None
-    try:
-        d = os.path.join(DATA, "sprites")
-        for n in os.listdir(d) if os.path.isdir(d) else []:
-            if os.path.splitext(n)[0].lower().replace(" ", "_") in ("idle", "idle_neutral", "neutral"):
-                t = Image.open(os.path.join(d, n)).convert("RGBA")
-                t.thumbnail((512, 512), Image.LANCZOS)
-                t = _transparent(t)
-                bb = t.getbbox()
-                if bb:
-                    t = t.crop(bb)
-                    m = max(t.size)
-                    sq = Image.new("RGBA", (m, m), (0, 0, 0, 0))
-                    sq.alpha_composite(t, ((m - t.width) // 2, (m - t.height) // 2))
-                    im = sq
-                break
-    except Exception:
-        im = None
-    if im is None:
-        f = find_icon()
-        if not f:
-            return "", ""
-        try:
-            im = Image.open(f).convert("RGBA")
-            w, h = im.size
-            m = min(w, h)
-            im = im.crop(((w - m) // 2, (h - m) // 2, (w + m) // 2, (h + m) // 2))
-        except Exception:
-            return "", ""
+    """The white M logo bundled in the exe: (data-url for the in-app logo, .ico path)."""
+    ico = os.path.join(getattr(sys, "_MEIPASS", BASE), "icon.ico")
     try:
         buf = io.BytesIO()
-        im.resize((96, 96), Image.LANCZOS).save(buf, "PNG")
-        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-        ico = os.path.join(DATA, "icon_cache.ico")
-        im.resize((256, 256), Image.LANCZOS).save(ico, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (256, 256)])
-        return url, ico
+        Image.open(ico).convert("RGBA").resize((96, 96), Image.LANCZOS).save(buf, "PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(), ico
     except Exception:
         return "", ""
 
@@ -2638,11 +2604,20 @@ def _head_only(im, seed=(0.36, 0.62)):
     from PIL import ImageDraw
     a = im.split()[3].point(lambda v: 1 if v > 8 else 0)
     sx, sy = int(seed[0] * im.width), int(seed[1] * im.height)
+    if a.getpixel((sx, sy)) != 1:  # uploaded art laid out differently: keep all of it
+        return im
     ImageDraw.floodfill(a, (sx, sy), 2)
     mask = a.point(lambda v: 255 if v == 2 else 0)
     out = Image.new("RGBA", im.size, (0, 0, 0, 0))
     out.paste(im, (0, 0), mask)
     return out
+
+
+def sprite_files(state):
+    d = os.path.join(DATA, "sprites")
+    return [os.path.join(d, f) for f in os.listdir(d)
+            if os.path.splitext(f)[0].lower().replace(" ", "_").replace("-", "_") in SPRITE_NAMES[state]
+            and f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
 
 
 def sprite_status():
@@ -2761,6 +2736,44 @@ class Api:
     def sprite_info(self):
         return sprite_status()
 
+    def sprite_list(self):
+        out = {}
+        for state in SPRITE_NAMES:
+            out[state] = ""
+            for f in sprite_files(state):
+                try:
+                    im = Image.open(f).convert("RGBA")
+                    im.thumbnail((128, 128))
+                    buf = io.BytesIO()
+                    im.save(buf, "PNG")
+                    out[state] = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+                except Exception:
+                    pass
+        return out
+
+    def sprite_set(self, state, data_url):
+        """Upload (or, with an empty data_url, remove) one face image. Returns an error text or ''."""
+        global SPRITES
+        if state not in SPRITE_NAMES:
+            return "Unknown sprite"
+        try:
+            im = Image.open(io.BytesIO(base64.b64decode(data_url.split(",", 1)[1]))).convert("RGBA") if data_url else None
+            old = os.path.join(DATA, "history", "sprites")
+            os.makedirs(old, exist_ok=True)
+            with SPR_LOCK:
+                for f in sprite_files(state):
+                    os.replace(f, os.path.join(old, f"{int(time.time())}_{os.path.basename(f)}"))
+                if im:
+                    im.thumbnail((1024, 1024))
+                    im.save(os.path.join(DATA, "sprites", state + ".png"))
+                shutil.rmtree(os.path.join(DATA, "sprites_cache"), ignore_errors=True)
+                SPRITES = {}
+            self.sprites()
+            js("window.reloadFace&&reloadFace()")
+            return ""
+        except Exception as e:
+            return str(e)
+
     def win_min(self):
         webview.windows[0].minimize()
 
@@ -2787,6 +2800,8 @@ class Api:
         if ui:
             CFG["ui"].update(ui)
         write(CFG_FILE, json.dumps(CFG, indent=2))
+        if "app_name" in patch:
+            js("document.querySelectorAll('.appname').forEach(e=>e.textContent=%s)" % json.dumps(CFG["app_name"]))
         return True
 
     def models(self):
@@ -2917,7 +2932,7 @@ class Api:
             return []
 
     def test_voice(self):
-        speak("Hey Marshall, it's Marceline. Can you hear me?", force=True)
+        speak(f"Hey Marshall, it's {CFG['app_name']}. Can you hear me?", force=True)
         return True
 
     def stop_all(self):
@@ -3021,7 +3036,7 @@ class Api:
             M.resize(w, h, FixPoint.SOUTH | FixPoint.EAST)
             if opened:
                 u = ctypes.windll.user32
-                u.SetForegroundWindow(u.FindWindowW(None, "Marceline mini"))
+                u.SetForegroundWindow(u.FindWindowW(None, APP_NAME + " mini"))
             if opened and M.x < 0:
                 M.move(0, M.y)
         except Exception:
@@ -3047,7 +3062,7 @@ class Api:
 
             class RC(ctypes.Structure):
                 _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
-            h = u.FindWindowW(None, "Marceline mini")
+            h = u.FindWindowW(None, APP_NAME + " mini")
             rc = RC()
             u.GetClientRect(h, ctypes.byref(rc))
             k = rc.r / max(1.0, float(data["iw"]))
@@ -3074,7 +3089,7 @@ class Api:
         def run():
             try:
                 u = ctypes.windll.user32
-                h = u.FindWindowW(None, "Marceline mini")
+                h = u.FindWindowW(None, APP_NAME + " mini")
 
                 class PT(ctypes.Structure):
                     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
@@ -3215,9 +3230,12 @@ function setFace(){const im=$('#avi');if(!SP.idle)return;let n='idle';
  const a=$('#av');if(a){a.classList.toggle('talk',n.startsWith('talking'));a.classList.toggle('think',n==='thinking')}}
 async function initFace(){try{SP=await A().sprites()}catch(e){SP={}}
  if(!SP.idle){try{const m=await A().sprite_info();if(window.faceFail)faceFail(m)}catch(e){}return}
- if(SP.bubble&&$('#bubi')){const b=document.querySelector('#av .bub'),[x,y]=(SP.bubble_pos||'.5,.4').split(',');$('#bubi').src=SP.bubble;b.classList.remove('plain');const d=b.querySelector('.d');d.style.left=(100-x*100)+'%';d.style.top=(y*100)+'%'}
- setFace();setInterval(setFace,150);
+ showBubble();setFace();if(faceOn)return;faceOn=true;setInterval(setFace,150);
  (function bl(){setTimeout(()=>{blinking=true;setFace();setTimeout(()=>{blinking=false;setFace()},140);bl()},2500+Math.random()*3500)})()}
+function showBubble(){const q=document.querySelector('#av .bub');if(q&&!SP.bubble)q.classList.add('plain');if(SP.bubble&&$('#bubi')){const b=document.querySelector('#av .bub'),[x,y]=(SP.bubble_pos||'.5,.4').split(',');$('#bubi').src=SP.bubble;b.classList.remove('plain');const d=b.querySelector('.d');d.style.left=(100-x*100)+'%';d.style.top=(y*100)+'%'}
+}
+window.reloadFace=async()=>{curFace='';try{SP=await A().sprites()}catch(e){return}if(SP.idle)initFace();else{const i=$('#avi');if(i)i.removeAttribute('src')}};
+let faceOn=false;
 window.faceFail=m=>{if(window.add)add('sys',m)};"""
 
 SHARED_JS = r"""let micT=0,micSec=0;
@@ -3294,11 +3312,11 @@ body.noglow .orb{display:none}
 .wc button{width:38px;height:30px;border:0;border-radius:8px;background:transparent;color:var(--mute);font-size:15px;cursor:pointer;transition:.15s}
 .wc button:hover{background:rgba(255,255,255,.1);color:#fff}
 .wc button.x:hover{background:#e5484d}
-.logo.img{background-size:cover;background-position:center;box-shadow:0 0 12px var(--a)}
 .top{position:relative;z-index:5;display:flex;align-items:center;gap:10px;padding:10px 16px;flex:none}
 .brand{display:flex;align-items:center;gap:8px;font-weight:600;letter-spacing:.3px;margin-right:10px}
 .brand small{color:var(--mute);font-weight:400}
 .logo{width:16px;height:16px;border-radius:50%;background:conic-gradient(var(--a),var(--a2),var(--a));box-shadow:0 0 14px var(--a)}
+.logo.img{width:24px;height:24px;border-radius:0;box-shadow:none;background:center/contain no-repeat}
 .btn,.sel,.in{border:1px solid var(--line);background:var(--glass);backdrop-filter:blur(var(--blur));border-radius:999px;padding:6px 14px;transition:.2s;outline:none}
 .btn:hover,.sel:hover{border-color:var(--a);transform:translateY(-1px)}
 .btn.pri{background:linear-gradient(135deg,var(--a),var(--a2));border:0;color:#0b0b14;font-weight:600}
@@ -3394,7 +3412,7 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 </style></head><body>
 <div class="bg"><div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div></div>
 <header class="top pywebview-drag-region">
- <div class="brand pywebview-drag-region"><span class="logo" id="logo"></span>Marceline <small id="ver"></small></div>
+ <div class="brand pywebview-drag-region"><span class="logo" id="logo"></span><span class="appname">Marceline</span> <small id="ver"></small></div>
  <select id="model" class="sel"></select>
  <button class="btn" id="bref" title="Refresh models">&#10227;</button>
  <button class="btn" id="bload">Load</button><button class="btn" id="bunl">Unload</button>
@@ -3454,6 +3472,9 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
  <section class="view" id="v-set"><h2>Settings</h2>
   <div class="panel"><h3>Model</h3><div id="fields"></div>
    <div class="row"><span></span><button class="btn pri" id="ssave">Save settings</button></div></div>
+  <div class="panel"><h3>Character</h3>
+   <div class="row"><span>Name shown at the top left</span><input class="in" id="appn" maxlength="30"></div>
+   <div class="row"><span>Character sprites</span><button class="btn" id="bspr">Upload images</button></div></div>
   <div class="panel"><h3>Voice</h3>
    <div class="row"><span>Speak replies</span><label class="sw"><input type="checkbox" id="v_on"><i></i></label></div>
    <div class="row"><span>Voice</span><select class="in" id="v_name"><option value="af_aoede">Aoede</option><option value="af_nicole">Nicole</option></select></div>
@@ -3464,6 +3485,10 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
   <div class="panel"><h3>About</h3><div class="row"><span id="aboutv"></span>
    <button class="btn" id="bupd2">Check for updates</button></div></div></section>
 </main></div>
+<div class="modal" id="spr"><div class="modal-card" style="width:min(720px,94vw);max-height:86vh;overflow:auto">
+ <h3>Character sprites</h3><p class="mute">Click a box to upload a picture. Start with idle. Plain white or transparent backgrounds work best.</p>
+ <div id="sgrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px;margin-bottom:14px"></div>
+ <input type="file" id="sfile" accept="image/png,image/jpeg,image/webp" hidden><button class="btn pri" id="sclose">Done</button></div></div>
 <div class="modal" id="modal"><div class="modal-card"></div></div><div id="toast"></div>
 <script>
 const $=s=>document.querySelector(s),A=()=>window.pywebview.api;
@@ -3603,9 +3628,19 @@ async function doUpdate(){toast('Checking GitHub...');const r=await A().check_up
 window.onProg=p=>{const e=$('#prog');if(e)e.style.width=p+'%'};
 window.onUpdErr=m=>{$('#modal').classList.remove('on');toast('Update failed: '+m)};
 
+function setName(n){document.querySelectorAll('.appname').forEach(e=>e.textContent=n)}
+let sState='';
+async function sprOpen(){const l=await A().sprite_list(),g=$('#sgrid');g.innerHTML='';$('#spr').classList.add('on');
+ Object.entries(l).forEach(([k,u])=>{const c=document.createElement('div');c.className='rpcard';c.style.cssText='flex-direction:column;gap:6px;margin:0';
+  c.innerHTML=(u?'<img src="'+u+'" style="width:90px;height:90px;object-fit:contain">':'<div style="height:90px;font-size:40px;line-height:90px">+</div>')+'<span>'+k+'</span>'+(u?'<button class="btn">Remove</button>':'');
+  c.onclick=()=>{sState=k;$('#sfile').click()};const x=c.querySelector('button');if(x)x.onclick=async e=>{e.stopPropagation();await sprSend(k,'')};g.appendChild(c)})}
+async function sprSend(k,u){const e=await A().sprite_set(k,u);toast(e||'Saved');sprOpen()}
 async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='v'+b.version;(b.notices||[]).forEach(n=>add('sys',n));if(b.icon){const l=$('#logo');l.classList.add('img');l.style.backgroundImage='url('+b.icon+')'}
  
  $('#aboutv').textContent='Version '+b.version+' - '+(b.frozen?'installed exe':'running from source');
+ setName(CFG.app_name);$('#appn').value=CFG.app_name;$('#appn').onchange=e=>{const n=e.target.value.trim()||'Marceline';e.target.value=CFG.app_name=n;setName(n);A().save_cfg({app_name:n})};
+ $('#bspr').onclick=sprOpen;$('#sclose').onclick=()=>$('#spr').classList.remove('on');
+ $('#sfile').onchange=e=>{const f=e.target.files[0];e.target.value='';if(!f)return;const r=new FileReader();r.onload=()=>sprSend(sState,r.result);r.readAsDataURL(f)};
  NAV.forEach(([k,l,svg])=>{const e=document.createElement('button');e.className='nav';e.dataset.v=k;e.innerHTML=`<svg viewBox="0 0 24 24">${svg}</svg>${l}`;e.onclick=()=>show(k);$('#nav').appendChild(e)});
  Object.entries(THEMES).forEach(([k,[c1,c2]])=>{const e=document.createElement('button');e.className='btn chip';e.textContent=k;e.style.setProperty('--c1',c1);e.style.setProperty('--c2',c2);
   e.onclick=()=>{Object.assign(CFG.ui,{theme:k,a:c1,a2:c2});$('#ca').value=c1;$('#cb').value=c2;saveUI()};$('#themes').appendChild(e)});
@@ -3693,7 +3728,7 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
 </style></head><body>
 <div id="av" title="Click: chat. Drag: move. Right-click: open the app"><div class="bub plain"><img id="bubi" alt=""><div class="d"><i></i><i></i><i></i></div></div><img id="avi" alt=""><span class="dot"></span></div>
 <div id="panel">
- <div id="head"><span>Marceline</span><span class="sp"></span><button class="ib" id="mopen" title="Open the app">&#9635;</button><button class="ib" id="mquit" title="Quit Marceline">&#9211;</button><button class="ib" id="mx" title="Close chat">&#10005;</button></div>
+ <div id="head"><span class="appname">Marceline</span><span class="sp"></span><button class="ib" id="mopen" title="Open the app">&#9635;</button><button class="ib" id="mquit" title="Quit">&#9211;</button><button class="ib" id="mx" title="Close chat">&#10005;</button></div>
  <div id="log"></div>
  <div id="pend"></div>
  <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (or paste / drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
@@ -3739,7 +3774,7 @@ function doShape(){const iw=innerWidth,ih=innerHeight,S=[],im=$('#avi'),avE=$('#
 function miniShape(){const o=new MutationObserver(shape);o.observe($('#av'),{attributes:true,attributeFilter:['class']});o.observe(document.body,{attributes:true,attributeFilter:['class']});
  $('#avi').addEventListener('load',shape);window.addEventListener('resize',()=>{shSig='';shape()});shape();setTimeout(()=>{shSig='';shape()},1500)}
 async function init(){const b=await A().boot();CFG=b.cfg;const r=document.documentElement.style;r.setProperty('--a',CFG.ui.a||'#a78bfa');r.setProperty('--a2',CFG.ui.a2||'#f472b6');
- scr=b.flags.screen;wireShared();updFlags();initFace();
+ scr=b.flags.screen;document.querySelectorAll('.appname').forEach(e=>e.textContent=b.cfg.app_name);wireShared();updFlags();initFace();
  setInterval(async()=>{try{asleep=!(await A().loaded())}catch(e){asleep=true}},3000);
  const av=$('#av');let dn=null,drag=false;
  av.addEventListener('mousedown',e=>{if(e.button===0){dn=[e.screenX,e.screenY];drag=false}});
@@ -3767,7 +3802,7 @@ def mini_noactivate(on):
     """While the face is just a face, clicking it must not pull focus out of a game."""
     try:
         u = ctypes.windll.user32
-        h = u.FindWindowW(None, "Marceline mini")
+        h = u.FindWindowW(None, APP_NAME + " mini")
         ex = u.GetWindowLongW(h, -20)
         u.SetWindowLongW(h, -20, (ex | 0x08000000) if on else (ex & ~0x08000000))
     except Exception:
@@ -3780,7 +3815,7 @@ def mini_top_loop():
     while not QUIT[0]:
         time.sleep(1.5)
         try:
-            h = u.FindWindowW(None, "Marceline mini")
+            h = u.FindWindowW(None, APP_NAME + " mini")
             if h and u.IsWindowVisible(h):
                 u.SetWindowPos(h, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
         except Exception:
@@ -3812,7 +3847,7 @@ def style_titlebar():
     time.sleep(1.5)
     try:
         u = ctypes.windll.user32
-        hwnd = u.FindWindowW(None, "Marceline")
+        hwnd = u.FindWindowW(None, APP_NAME)
         if ICON_ICO and hwnd:
             for kind, size in ((1, 32), (0, 16)):  # ICON_BIG, ICON_SMALL
                 h = u.LoadImageW(None, ICON_ICO, 1, size, size, 0x10)
@@ -3853,10 +3888,10 @@ def start_tray():
 
         def _quit(icon=None, item=None):
             quit_all()
-        menu = pystray.Menu(pystray.MenuItem("Open Marceline", _main, default=True),
+        menu = pystray.Menu(pystray.MenuItem(lambda _: "Open " + CFG["app_name"], _main, default=True),
                             pystray.MenuItem("Show / hide her face", _face),
                             pystray.MenuItem("Quit", _quit))
-        TRAY[0] = pystray.Icon("Marceline", img, "Marceline", menu)
+        TRAY[0] = pystray.Icon("MarshallAi", img, APP_NAME, menu)
         TRAY[0].run_detached()
     except Exception:
         TRAY[0] = None
@@ -3872,16 +3907,87 @@ def _on_main_closing():
     return False
 
 
+UNKEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MarshallAi"
+
+
+def _powershell(code):
+    subprocess.run(["powershell", "-NoProfile", "-Command", code], creationflags=NOWIN, timeout=60)
+
+
+def _clean_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def install():
+    """A downloaded exe installs itself (Start menu, desktop, installed apps) and starts the installed copy."""
+    if not FROZEN or os.path.normcase(sys.executable) == os.path.normcase(APP_EXE):
+        return False
+    try:
+        import winreg
+        for p in psutil.process_iter(["exe"]):
+            if os.path.normcase(p.info["exe"] or "") == os.path.normcase(APP_EXE):
+                p.kill()
+        os.makedirs(INSTALL_DIR, exist_ok=True)
+        for n in range(20):
+            try:
+                shutil.copy2(sys.executable, APP_EXE)
+                break
+            except OSError:
+                if n == 19:
+                    raise
+                time.sleep(0.5)
+        q = lambda v: v.replace("'", "''")
+        _powershell("$s=New-Object -ComObject WScript.Shell;foreach($f in 'Programs','Desktop'){"
+                    f"$l=$s.CreateShortcut((Join-Path ([Environment]::GetFolderPath($f)) '{APP_NAME}.lnk'));"
+                    f"$l.TargetPath='{q(APP_EXE)}';$l.WorkingDirectory='{q(INSTALL_DIR)}';$l.Save()}}")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNKEY) as k:
+            for name, val in (("DisplayName", APP_NAME), ("DisplayIcon", APP_EXE), ("Publisher", "MarshalI-ly"),
+                              ("InstallLocation", INSTALL_DIR), ("UninstallString", f'"{APP_EXE}" --uninstall')):
+                winreg.SetValueEx(k, name, 0, winreg.REG_SZ, val)
+        subprocess.Popen([APP_EXE], cwd=INSTALL_DIR, env=_clean_env())
+        return True
+    except Exception:
+        return False  # couldn't install: just run from where it is
+
+
+def uninstall():
+    if ctypes.windll.user32.MessageBoxW(None, "Uninstall Marshall Ai? Your memories, personas and sprites are kept.",
+                                        APP_NAME, 4) != 6:
+        return
+    import winreg
+    try:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UNKEY)
+    except OSError:
+        pass
+    _powershell("foreach($f in 'Programs','Desktop'){Remove-Item (Join-Path ([Environment]::GetFolderPath($f)) "
+                f"'{APP_NAME}.lnk') -ErrorAction SilentlyContinue}}")
+    bat = os.path.join(os.environ.get("TEMP", DATA), "marshallai_uninstall.bat")
+    write(bat, f'@echo off\nchcp 65001 >nul\ntaskkill /f /im "{APP_NAME}.exe" >nul 2>&1\nping -n 4 127.0.0.1 >nul\n'
+               f'rmdir /s /q "{INSTALL_DIR}"\ndel "%~f0"\n')
+    subprocess.Popen(["cmd", "/c", bat], creationflags=NOWIN, env=_clean_env())
+
+
 if __name__ == "__main__":
+    if "--uninstall" in sys.argv:
+        uninstall()
+        sys.exit()
+    if install():
+        sys.exit()
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MarshalI.MarshallAi")
+    except Exception:
+        pass
     try:
         sw, sh = ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1)
     except Exception:
         sw, sh = 1920, 1080
-    W = webview.create_window("Marceline", html=HTML, js_api=Api(), width=1120, height=740,
+    W = webview.create_window(APP_NAME, html=HTML, js_api=Api(), width=1120, height=740,
                               min_size=(860, 560), background_color="#0b0b14",
                               frameless=True, easy_drag=False)
     W.events.closing += _on_main_closing
-    M = webview.create_window("Marceline mini", html=MINI_HTML, js_api=Api(), width=MINI_SHUT[0],
+    M = webview.create_window(APP_NAME + " mini", html=MINI_HTML, js_api=Api(), width=MINI_SHUT[0],
                               height=MINI_SHUT[1], x=max(0, sw - MINI_SHUT[0] - 30), y=max(0, sh - MINI_SHUT[1] - 90),
                               min_size=(100, 100), frameless=True, easy_drag=False, transparent=False, background_color="#100e1c", on_top=True,
                               shadow=False)
