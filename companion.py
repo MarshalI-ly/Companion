@@ -91,7 +91,7 @@ DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 8192, "temperature": 0.
             "quiet": False, "voice_on": True, "voice": "af_aoede", "voice_speed": 1.0, "mic_device": "", "mic_key": "rctrl", "talk_every_min": 8, "screen_every_s": 30,
             "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
             "approve_input": 1, "approve_close": 1, "approve_python": 1, "approve_screen": 1, "play_max_steps": 60, "discord_token": "",
-            "repo": DEFAULT_REPO, "app_name": "Marceline",
+            "repo": DEFAULT_REPO, "app_name": "Marceline", "show_face": True,
             "ui": {"theme": "silk", "a": "#a78bfa", "a2": "#f472b6", "blur": 24,
                    "glow": True, "compact": False, "stats": True}}
 REMEMBER_RE = re.compile(r"(?:^|[.!?,;]\s*)(?:(?:please|pls|plz|can you|could you|hey|just|also|and|ok|okay|yo|so|now|oh)\s+)*"
@@ -2808,6 +2808,23 @@ class Api(models_page.ModelsApi):
             js("document.querySelectorAll('.appname').forEach(e=>e.textContent=%s)" % json.dumps(CFG["app_name"]))
         return True
 
+    def set_face(self, on):
+        try:
+            M.show() if on else M.hide()
+        except Exception:
+            pass
+        return self.save_cfg({"show_face": bool(on)})
+
+    def face_on(self):
+        return bool(CFG.get("show_face", True))
+
+    def cleanup_scan(self):
+        return old_copies()
+
+    def cleanup_run(self, paths):
+        ok = set(old_copies())
+        return recycle([p for p in paths if p in ok])
+
     def models(self):
         try:
             return [m["name"] for m in http_json(OLLAMA + "/api/tags", timeout=4).get("models", [])]
@@ -3481,6 +3498,9 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
   <div class="panel"><h3>Character</h3>
    <div class="row"><span>Name shown at the top left</span><input class="in" id="appn" maxlength="30"></div>
    <div class="row"><span>Character sprites</span><button class="btn" id="bspr">Upload images</button></div></div>
+  <div class="panel"><h3>App</h3>
+   <div class="row"><span>Show the small head on the desktop</span><label class="sw"><input type="checkbox" id="t_face"><i></i></label></div>
+   <div class="row"><span>Old copies and update leftovers</span><button class="btn" id="bclean">Clean up</button></div></div>
   <div class="panel"><h3>Voice</h3>
    <div class="row"><span>Speak replies</span><label class="sw"><input type="checkbox" id="v_on"><i></i></label></div>
    <div class="row"><span>Voice</span><select class="in" id="v_name"><option value="af_aoede">Aoede</option><option value="af_nicole">Nicole</option></select></div>
@@ -3522,7 +3542,7 @@ function ask(title,body,o={}){return new Promise(res=>{const m=modal(`<h3>${titl
 
 function show(v){document.querySelectorAll('.view').forEach(e=>e.classList.toggle('active',e.id==='v-'+v));
  document.querySelectorAll('.nav').forEach(e=>e.classList.toggle('active',e.dataset.v===v));
- A().rp_active(v==='rp');if(v==='rp')rpOpen();if(v==='pers')loadPers();if(v==='mem')refreshMem();if(v==='mon')poll();if(v==='models')mpLoad()}
+ A().rp_active(v==='rp');if(v==='rp')rpOpen();if(v==='pers')loadPers();if(v==='mem')refreshMem();if(v==='mon')poll();if(v==='models')mpLoad();if(v==='set')A().face_on().then(v=>$('#t_face').checked=CFG.show_face=v)}
 
 /* chat */
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
@@ -3646,7 +3666,11 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  
  $('#aboutv').textContent='Version '+b.version+' - '+(b.frozen?'installed exe':'running from source');
  setName(CFG.app_name);$('#appn').value=CFG.app_name;$('#appn').onchange=e=>{const n=e.target.value.trim()||'Marceline';e.target.value=CFG.app_name=n;setName(n);A().save_cfg({app_name:n})};
- $('#bspr').onclick=sprOpen;$('#sclose').onclick=()=>$('#spr').classList.remove('on');
+ $('#bspr').onclick=sprOpen;
+ $('#t_face').onchange=e=>{CFG.show_face=e.target.checked;A().set_face(e.target.checked)};
+ $('#t_face').checked=CFG.show_face!==false;
+ $('#bclean').onclick=async()=>{const f=await A().cleanup_scan();if(!f.length)return toast('Nothing to clean up');
+  if(await ask('Move '+f.length+' file(s) to the Recycle Bin?',f.map(esc).join('<br>')))toast(await A().cleanup_run(f)?'Cleaned up':'Some files could not be removed')};$('#sclose').onclick=()=>$('#spr').classList.remove('on');
  $('#sfile').onchange=e=>{const f=e.target.files[0];e.target.value='';if(!f)return;const r=new FileReader();r.onload=()=>sprSend(sState,r.result);r.readAsDataURL(f)};
  NAV.forEach(([k,l,svg])=>{const e=document.createElement('button');e.className='nav';e.dataset.v=k;e.innerHTML=`<svg viewBox="0 0 24 24">${svg}</svg>${l}`;e.onclick=()=>show(k);$('#nav').appendChild(e)});
  Object.entries(THEMES).forEach(([k,[c1,c2]])=>{const e=document.createElement('button');e.className='btn chip';e.textContent=k;e.style.setProperty('--c1',c1);e.style.setProperty('--c2',c2);
@@ -3868,6 +3892,51 @@ def style_titlebar():
 TRAY = [None]
 
 
+def old_copies():
+    """Leftover update files and extra copies of the app's exe. Never data, models or folders."""
+    if not FROZEN:
+        return []
+    keep = {os.path.normcase(sys.executable), os.path.normcase(APP_EXE)}
+    home = os.path.expanduser("~")
+    dirs = {BASE, INSTALL_DIR}
+    for root in (home, os.environ.get("OneDrive") or home):
+        for name in ("Desktop", "Downloads", "Documents"):
+            top = os.path.join(root, name)
+            if os.path.isdir(top):
+                dirs.add(top)
+                try:
+                    dirs.update(e.path for e in os.scandir(top) if e.is_dir())
+                except OSError:
+                    pass
+    exe = re.compile(r"^(marshall ?ai|companion)( ?\(\d+\)| - copy( \(\d+\))?)?\.exe$", re.I)
+    found = []
+    for d in dirs:
+        try:
+            for f in os.listdir(d):
+                p = os.path.join(d, f)
+                leftover = d in (BASE, INSTALL_DIR) and f.lower() in ("update_new.exe", "_update.bat")
+                if (exe.match(f) or leftover) and os.path.isfile(p) and os.path.normcase(p) not in keep:
+                    found.append(p)
+        except OSError:
+            pass
+    return sorted(found)
+
+
+def recycle(paths):
+    """Sends files to the Recycle Bin, so a clean up can be undone."""
+    if not paths:
+        return False
+    from ctypes import wintypes as wt
+
+    class OP(ctypes.Structure):
+        _fields_ = [("hwnd", wt.HWND), ("wFunc", wt.UINT), ("pFrom", ctypes.c_void_p), ("pTo", ctypes.c_void_p),
+                    ("fFlags", wt.WORD), ("fAborted", wt.BOOL), ("maps", ctypes.c_void_p), ("title", ctypes.c_void_p)]
+
+    buf = ctypes.create_unicode_buffer("\0".join(paths) + "\0")
+    op = OP(None, 3, ctypes.addressof(buf), None, 0x0454, False, None, None)
+    return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0 and not op.fAborted
+
+
 def start_tray():
     """System-tray icon: she keeps running when the big window is closed."""
     try:
@@ -3878,20 +3947,11 @@ def start_tray():
             img = _I.open(ICON_ICO).convert("RGBA")
         else:
             img = _I.new("RGBA", (64, 64), (167, 139, 250, 255))
-        face = [True]
-
         def _main(icon=None, item=None):
             Api().show_main()
 
         def _face(icon=None, item=None):
-            try:
-                if face[0]:
-                    M.hide()
-                else:
-                    M.show()
-                face[0] = not face[0]
-            except Exception:
-                pass
+            Api().set_face(not CFG.get("show_face", True))
 
         def _quit(icon=None, item=None):
             quit_all()
@@ -3997,7 +4057,7 @@ if __name__ == "__main__":
     M = webview.create_window(APP_NAME + " mini", html=MINI_HTML, js_api=Api(), width=MINI_SHUT[0],
                               height=MINI_SHUT[1], x=max(0, sw - MINI_SHUT[0] - 30), y=max(0, sh - MINI_SHUT[1] - 90),
                               min_size=(100, 100), frameless=True, easy_drag=False, transparent=False, background_color="#100e1c", on_top=True,
-                              shadow=False)
+                              shadow=False, hidden=not CFG.get("show_face", True))
     sess_start()
     atexit.register(sess_end)
     start_tray()

@@ -20,6 +20,35 @@ CATS = [
  ("Weak PCs", [("gemma4:e2b","Gemma 4 E2B",7.2,"Small, sees and hears"),("granite4:3b","Granite 4 3B",2.1,"Tiny and quick")]),
  ("Memory & search", [("qwen3-embedding:0.6b","Qwen3 Embedding",0.6,"Finding related text"),("nomic-embed-text","Nomic Embed",0.3,"Very light text search")]),
 ]
+def _more(rows):
+    return [(t, n, g, b) for t, n, g, b in (r.split("|") for r in rows.split(";")) for g in [float(g)]]
+
+for _t, _r in (
+ ("Chat & writing", "qwen3.5:9b|Qwen 3.5 9B|6.6|Newer all-rounder that fits 12 GB;qwen3:14b|Qwen 3 14B|9.3|Smarter chat, still fits 12 GB;gemma3:12b|Gemma 3 12B|8.1|Friendly writing, sees images;mistral-nemo:12b|Mistral Nemo 12B|7.1|Long chats and roleplay;llama3.1:8b|Llama 3.1 8B|4.9|Reliable classic;glm4:9b|GLM-4 9B|5.5|Underrated chat and tools;hermes3:8b|Hermes 3 8B|4.7|Stays in character;dolphin3:8b|Dolphin 3 8B|4.9|Fewer refusals;openchat:7b|OpenChat 7B|4.1|Casual chat;cogito:8b|Cogito 8B|4.9|Can think before answering;aya-expanse:8b|Aya Expanse 8B|5.1|Many languages;falcon3:10b|Falcon 3 10B|6.3|Lesser-known all-rounder;solar:10.7b|Solar 10.7B|6.1|Compact instruction following;olmo2:13b|OLMo 2 13B|8.4|Fully open research model;mistral:7b|Mistral 7B|4.4|Fast and light"),
+ ("Coding", "qwen2.5-coder:14b|Qwen2.5-Coder 14B|9|Best size for 12 GB coding;qwen2.5-coder:7b|Qwen2.5-Coder 7B|4.7|Fast code help;codegemma:7b|CodeGemma 7B|5|Code completion;starcoder2:7b|StarCoder2 7B|4|Autocomplete"),
+ ("Reasoning & math", "deepseek-r1:14b|DeepSeek R1 14B|9|Strong step-by-step for 12 GB;deepseek-r1:8b|DeepSeek R1 8B|5.2|Lighter reasoning;granite3.3:8b|Granite 3.3 8B|4.9|Reasoning and documents"),
+ ("Reading images", "qwen2.5vl:7b|Qwen2.5-VL 7B|6|Screenshots and text in images;minicpm-v:8b|MiniCPM-V 8B|5.5|Small but sharp vision;llava:13b|LLaVA 13B|8|Describing pictures;moondream|Moondream|1.7|Tiny image reader"),
+ ("Weak PCs", "qwen3:4b|Qwen 3 4B|2.5|Smart for its size;gemma3:4b|Gemma 3 4B|3.3|Light, sees images;phi4-mini|Phi-4 Mini|2.5|Small logic;llama3.2:3b|Llama 3.2 3B|2|Very fast;command-r7b|Command R7B|5.1|Answering from documents;smollm2:1.7b|SmolLM2 1.7B|1.8|Runs on almost anything"),
+ ("Memory & search", "bge-m3|BGE-M3|1.2|Search in many languages"),
+):
+    dict(CATS)[_t].extend(_more(_r))
+
+def _ggufs():
+    home, found = os.path.expanduser("~"), []
+    for d in ("Downloads", "Desktop", "Documents", ".lmstudio/models", ".cache/lm-studio/models"):
+        top = os.path.join(home, d)
+        for root, dirs, files in os.walk(top):
+            if root[len(top):].count(os.sep) >= 3:
+                dirs[:] = []
+            for f in files:
+                p = os.path.join(root, f)
+                if f.lower().endswith(".gguf") and "mmproj" not in f.lower() and os.path.getsize(p) > 2e8:
+                    found.append(p)
+    top = os.path.join(STORE, "files")
+    if os.path.isdir(top):
+        found += [os.path.join(top, f) for f in os.listdir(top) if f.lower().endswith(".gguf")]
+    return found
+
 # Not Ollama models: listed with a link only.  name, GB (rough), VRAM, best at
 OTHER = [
  ("Image generation", [("FLUX.2",30,"16-24","Most consistent, high resolution"),("Qwen-Image",20,"16","Realism and text in pictures"),("Stable Diffusion XL",7,"8","Huge add-on library, light")]),
@@ -70,10 +99,10 @@ class ModelsApi:
     def mp_list(self):
         try:
             with _req("/api/tags", timeout=4) as r:
-                have = {m["name"] for m in json.load(r).get("models", [])}
+                have = {m["name"]: m.get("size", 0) for m in json.load(r).get("models", [])}
             up = True
         except Exception:
-            have, up = set(), False
+            have, up = {}, False
         vram, ram = _vram(), round(psutil.virtual_memory().total / 2**30, 1)
         cats = []
         for title, rows in CATS:
@@ -84,14 +113,19 @@ class ModelsApi:
                 elif need <= vram: fit = ""
                 elif need <= vram + ram * 0.5: fit = "Too much VRAM - will run slow"
                 else: fit = "Too big for your PC"
-                items.append({"tag": tag, "name": name, "gb": gb, "vram": need, "best": best, "fit": fit,
-                              "installed": tag in have or tag + ":latest" in have})
+                real = next((h for h in have if h in (tag, tag + ":latest") or h.startswith(tag + "-")), None)
+                items.append({"tag": real or tag, "name": name, "gb": gb, "vram": need, "best": best, "fit": fit,
+                              "installed": bool(real)})
             cats.append({"title": title, "items": items})
+        mine = [{"tag": n, "name": n, "gb": round(z / 1e9, 1), "vram": round(z / 1e9 * 1.15 + 1), "best": "Already on your PC",
+                 "installed": True, "fit": ""} for n, z in sorted(have.items())]
+        if mine:
+            cats.insert(0, {"title": "On your PC", "items": mine})
         for title, rows in OTHER:
             cats.append({"title": title, "items": [{"tag": "", "name": n, "gb": gb, "vram": v, "best": b, "installed": False,
                          "fit": "Online only" if not gb else ""} for n, gb, v, b in rows]})
         disk = STORE if os.path.isdir(STORE) else os.path.dirname(STORE)
-        return {"cats": cats, "vram": vram, "ram": ram, "up": up, "folder": STORE, "organized": _organized(),
+        return {"cats": cats, "files": _ggufs(), "vram": vram, "ram": ram, "up": up, "folder": STORE, "organized": _organized(),
                 "free": int(shutil.disk_usage(disk if os.path.isdir(disk) else os.path.expanduser("~")).free / 2**30)}
 
     def mp_install(self, tag):
@@ -115,6 +149,29 @@ class ModelsApi:
         else:
             os.makedirs(STORE, exist_ok=True)
             os.startfile(STORE)
+
+    def mp_file(self, path, add):
+        """Move a loose .gguf file into the app folder, or add it to Ollama."""
+        try:
+            if path not in _ggufs():
+                return "File not found"
+            if add:
+                name = "".join(c if c.isalnum() or c in "-_." else "-" for c in os.path.basename(path)[:-5].lower())
+                mf = os.path.join(STORE, "Modelfile")
+                os.makedirs(STORE, exist_ok=True)
+                with open(mf, "w", encoding="utf-8") as f:
+                    f.write('FROM "%s"\n' % path)
+                r = subprocess.run(["ollama", "create", name, "-f", mf], capture_output=True, text=True,
+                                   errors="replace", creationflags=NOWIN)
+                return "" if r.returncode == 0 else r.stderr[-200:]
+            dest = os.path.join(STORE, "files")
+            os.makedirs(dest, exist_ok=True)
+            if os.path.exists(os.path.join(dest, os.path.basename(path))):
+                return "Already in the folder"
+            shutil.move(path, dest)
+            return ""
+        except Exception as e:
+            return str(e)
 
     def mp_organize(self):
         """Move Ollama's models into the app folder and leave a folder link at the old place."""
@@ -150,8 +207,18 @@ SNIPPET = r"""<style>.mrw{display:flex;gap:10px;align-items:center;padding:7px 0
 let MP=null;
 async function mpLoad(){if(!MP)$('#mplist').innerHTML='<p class="mute">Checking your PC…</p>';MP=await A().mp_list();
  $('#mpinfo').textContent=`Your PC: ${MP.vram?MP.vram+' GB VRAM':'GPU unknown'}, ${MP.ram} GB RAM, ${MP.free} GB free`+(MP.up?'':' — Ollama is not running');
- $('#mplist').innerHTML=MP.cats.map((c,i)=>`<div class="panel"><h3>${esc(c.title)}</h3>${c.items.map((m,k)=>`<div class="mrw"><span>${k+1}.</span><b>${esc(m.name)}</b>
+ $('#mplist').innerHTML=`<div class="panel"><div class="mrw"><input class="in" id="mpq" placeholder="Search models" style="flex:1" oninput="mpFind(this.value)"></div>
+ <div class="mrw"><input class="in" id="mpany" placeholder="Install any Ollama model by name" style="flex:1"><button class="btn" onclick="mpAny()">Install</button></div>
+ ${MP.organized?'':'<div class="mrw"><span class="sp">Keep all Ollama models in the app folder</span><button class="btn" onclick="mpMoveAll()">Move them</button></div>'}</div>`+
+ (MP.files.length?`<div class="panel"><h3>Model files found on your PC</h3>${MP.files.map((f,n)=>`<div class="mrw"><span style="word-break:break-all">${esc(f.split(/[\\/]/).pop())}</span><span class="sp"></span><button class="btn" onclick="mpFile(${n},false)">Move to folder</button><button class="btn" onclick="mpFile(${n},true)">Add to app</button></div>`).join('')}</div>`:'')+MP.cats.map((c,i)=>`<div class="panel"><h3>${esc(c.title)}</h3>${c.items.map((m,k)=>`<div class="mrw"><span>${k+1}.</span><b>${esc(m.name)}</b>
  ${m.installed?'<span class="mok">Installed</span>':''}<span class="mwarn">${esc(m.fit)}</span><span class="sp"></span><button class="btn" onclick="mpView(${i},${k})">View</button></div>`).join('')}</div>`).join('')}
+function mpFind(q){q=q.toLowerCase();document.querySelectorAll('#mplist .panel').forEach((p,n)=>{if(!n)return;let any=false;
+ p.querySelectorAll('.mrw').forEach(r=>{const hit=r.textContent.toLowerCase().includes(q);r.style.display=hit?'':'none';any=any||hit});p.style.display=any?'':'none'})}
+async function mpMoveAll(){if(!await ask('Move models?','Ollama restarts and your models move to '+esc(MP.folder)))return;const e=await A().mp_organize();toast(e||'Moved');mpLoad()}
+async function mpFile(n,add){const f=MP.files[n];if(!await ask(add?'Add to the app?':'Move this file?',add?'Ollama makes its own copy, so it uses that space again.':'Other apps such as LM Studio will no longer find it.'))return;
+ toast('Working…');const e=await A().mp_file(f,add);toast(e||'Done');mpLoad()}
+async function mpAny(){const t=$('#mpany').value.trim().replace(/^ollama (run|pull) /,'');if(!t)return;await A().mp_install(t);toast('Downloading '+t);mpAnyWatch(t)}
+async function mpAnyWatch(t){const j=await A().mp_job(t);if(!j)return;if(!j.done){$('#mpinfo').textContent=t+': '+j.pct+'%';return setTimeout(()=>mpAnyWatch(t),1000)}toast(j.error||t+' installed');mpLoad()}
 async function mpView(i,k){const m=MP.cats[i].items[k],web=!m.tag;
  modal(`<h3>${esc(m.name)}</h3><p><b>Best at:</b> ${esc(m.best)}<br><b>Storage:</b> ${m.gb?'about '+m.gb+' GB':'none (online)'}<br><b>VRAM expected:</b> ${m.gb?'about '+m.vram+' GB':'none'}<br>
  <span class="mwarn">${esc(m.fit)}</span>${web&&m.gb?'<br>Needs a separate engine such as ComfyUI, so it cannot be installed from here yet.':''}</p><p class="mute" id="mpst"></p>
