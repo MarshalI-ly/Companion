@@ -49,6 +49,20 @@ def _ggufs():
         found += [os.path.join(top, f) for f in os.listdir(top) if f.lower().endswith(".gguf")]
     return found
 
+# Best to worst at the job in each category, whatever the PC can run.
+RANK = ("qwen3.8:27b gemma4:31b llama3.3:70b gemma4:12b qwen3.5:9b qwen3:14b gemma3:12b mistral-nemo:12b qwen3:8b glm4:9b "
+        "cogito:8b olmo2:13b falcon3:10b llama3.1:8b hermes3:8b dolphin3:8b aya-expanse:8b solar:10.7b openchat:7b mistral:7b "
+        "qwen3-coder:30b devstral-small-2:24b muse-glimmer:30b qwen2.5-coder:14b qwen2.5-coder:7b codegemma:7b starcoder2:7b "
+        "gpt-oss:120b deepseek-r1:32b gpt-oss:20b deepseek-r1:14b phi4:14b deepseek-r1:8b granite3.3:8b "
+        "mistral-small3.2:24b qwen2.5vl:7b medgemma1.5:4b minicpm-v:8b llava:13b moondream "
+        "gemma4:e2b qwen3:4b gemma3:4b command-r7b phi4-mini granite4:3b llama3.2:3b smollm2:1.7b "
+        "qwen3-embedding:0.6b bge-m3 nomic-embed-text").split()
+NOTES = {"deepseek-r1:14b": " (slower than Phi-4, better on hard problems)", "phi4:14b": " (faster than DeepSeek R1 14B)",
+         "gemma4:12b": " (Qwen 3.5 9B is faster)", "medgemma1.5:4b": " (medical only)"}
+for _t, _rows in CATS:
+    _rows.sort(key=lambda m: RANK.index(m[0]) if m[0] in RANK else len(RANK))
+    _rows[:] = [(t, n, g, b + NOTES.get(t, "")) for t, n, g, b in _rows]
+
 # Not Ollama models: listed with a link only.  name, GB (rough), VRAM, best at
 OTHER = [
  ("Image generation", [("FLUX.2",30,"16-24","Most consistent, high resolution"),("Qwen-Image",20,"16","Realism and text in pictures"),("Stable Diffusion XL",7,"8","Huge add-on library, light")]),
