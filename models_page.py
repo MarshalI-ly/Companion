@@ -363,6 +363,9 @@ class ModelsApi:
             JOBS[tag] = {"pct": 0, "done": False}
             threading.Thread(target=_pull, args=(tag,), daemon=True).start()
 
+    def mp_jobs(self):
+        return {t: dict(j) for t, j in list(JOBS.items())}
+
     def mp_job(self, tag):
         return JOBS.get(tag)
 
@@ -410,10 +413,15 @@ async function mpLoad(){if(!MP)$('#mplist').innerHTML='<p class="mute">Checking 
  $('#mpinfo').textContent=`Your PC: ${MP.vram?MP.vram+' GB VRAM':'GPU unknown'}, ${MP.ram} GB RAM, ${MP.free} GB free`+(MP.up?'':' — Ollama is not running');
  $('#mplist').innerHTML=`<div class="panel"><div class="mrw"><input class="in" id="mpq" placeholder="Search models" style="flex:1" oninput="mpFind(this.value)"></div>
  <div class="mrw"><input class="in" id="mpany" placeholder="Install any Ollama model by name" style="flex:1"><button class="btn" onclick="mpAny()">Install</button></div></div>`+
- (MP.files.length?`<div class="panel"><h3>Model files found on your PC</h3>${MP.files.map((f,n)=>`<div class="mrw"><span style="word-break:break-all">${esc(f.split(/[\\/]/).pop())}</span><span class="sp"></span><button class="btn" onclick="mpFile(${n},false)">Move to folder</button><button class="btn" onclick="mpFile(${n},true)">Add to app</button></div>`).join('')}</div>`:'')+MP.cats.map((c,i)=>`<div class="panel"><h3>${esc(c.title)}</h3>${c.items.map((m,k)=>`<div class="mrw"><span>${k+1}.</span><b>${esc(m.name)}</b> <span class="mute">${esc(m.kind||'')}</span>
+ (MP.files.length?`<div class="panel"><h3>Model files found on your PC</h3>${MP.files.map((f,n)=>`<div class="mrw"><span style="word-break:break-all">${esc(f.split(/[\\/]/).pop())}</span><span class="sp"></span><button class="btn" onclick="mpFile(${n},false)">Move to folder</button><button class="btn" onclick="mpFile(${n},true)">Add to app</button></div>`).join('')}</div>`:'')+MP.cats.map((c,i)=>(i===(MP.cats[0].title==='On your PC'?1:0)?'<div class="panel" id="mpdl" style="display:none"></div>':'')+`<div class="panel"><h3>${esc(c.title)}</h3>${c.items.map((m,k)=>`<div class="mrw"><span>${k+1}.</span><b>${esc(m.name)}</b> <span class="mute">${esc(m.kind||'')}</span>
  ${m.installed?'<span class="mok">Installed</span>':''}<span class="mwarn">${esc(m.fit)}</span><span class="sp"></span><button class="btn" onclick="mpView(${i},${k})">View</button></div>`).join('')}</div>`).join('')}
-function mpFind(q){q=q.toLowerCase();document.querySelectorAll('#mplist .panel').forEach((p,n)=>{if(!n)return;let any=false;
+function mpFind(q){q=q.toLowerCase();document.querySelectorAll('#mplist .panel').forEach((p,n)=>{if(!n||p.id==='mpdl')return;let any=false;
  p.querySelectorAll('.mrw').forEach(r=>{const hit=r.textContent.toLowerCase().includes(q);r.style.display=hit?'':'none';any=any||hit});p.style.display=any?'':'none'})}
+async function mpJobs(){if(!$('#mpdl'))return;const J=await A().mp_jobs(),box=$('#mpdl');if(!box)return;
+ const rows=Object.entries(J).filter(([t,j])=>!j.done||j.error),all=MP.cats.flatMap(c=>c.items);
+ box.style.display=rows.length?'':'none';
+ box.innerHTML='<h3>Downloading</h3>'+rows.map(([t,j])=>`<div class="mrw"><b>${esc((all.find(m=>m.tag===t)||{}).name||t)}</b><span class="sp"></span>${j.error?`<span class="mwarn">Failed: ${esc(j.error)}</span>`:`<progress value="${j.pct}" max="100"></progress><span>${j.pct}%</span>`}</div>`).join('')}
+setInterval(mpJobs,1000);
 async function mpFile(n,add){const f=MP.files[n];if(!await ask(add?'Add to the app?':'Move this file?',add?'Ollama makes its own copy, so it uses that space again.':'Other apps such as LM Studio will no longer find it.'))return;
  toast('Working…');const e=await A().mp_file(f,add);toast(e||'Done');mpLoad()}
 async function mpAny(){const t=$('#mpany').value.trim().replace(/^ollama (run|pull) /,'');if(!t)return;await A().mp_install(t);toast('Downloading '+t);mpAnyWatch(t)}
