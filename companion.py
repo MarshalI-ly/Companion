@@ -90,7 +90,7 @@ Rules: (anything you must always / never do)"""
 DEFAULTS = {"model": "", "keep_alive_min": 5, "num_ctx": 8192, "temperature": 0.8, "history_msgs": 20,
             "quiet": False, "voice_on": True, "voice": "af_aoede", "voice_speed": 1.0, "mic_device": "", "mic_key": "rctrl", "talk_every_min": 8, "screen_every_s": 30,
             "unload_apps": "RobloxStudioBeta, blender", "unload_fullscreen": 1,
-            "approve_input": 1, "approve_close": 1, "approve_python": 1, "approve_screen": 1, "play_max_steps": 60, "discord_token": "",
+            "perm": "trusted", "play_max_steps": 60, "discord_token": "",
             "repo": DEFAULT_REPO, "app_name": "Marceline", "show_face": True,
             "ui": {"theme": "silk", "a": "#a78bfa", "a2": "#f472b6", "blur": 24,
                    "glow": True, "compact": False, "stats": True}}
@@ -596,7 +596,7 @@ def grab_screen():
     except Exception as e:
         js("onSys(%s)" % json.dumps("Couldn't capture the screen: %s" % e))
         S["screen"] = False
-        js("onFlags(%s)" % json.dumps({"quiet": bool(CFG.get("quiet")), "screen": False}))
+        js("onFlags(%s)" % json.dumps({"quiet": bool(CFG.get("quiet")), "screen": False, "mute": not CFG.get("voice_on")}))
         return None
 
 
@@ -797,7 +797,7 @@ TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs i
              "clipboard. [[OPEN: app, folder or url]]. [[CLOSE: app]] (he approves; really ends it, you get the result).  [[MEDIA: playpause|next|prev|volup|voldown|mute]]. "
              "[[TIME]] [[SYSINFO]] (time, CPU, RAM, GPU, the window he is in). [[PROCS]] running apps with exact names and RAM. [[RUN: sandbox\\name.py]] runs a Python file you wrote (he approves). [[TWITCH: channel]] reads live chat for 8 s. "
              "[[DISCORD: channel id]] last messages. [[PY]]\ncode\n[[/PY]] runs a Python script (he approves it; never write "
-             "malware or hacking tools). PC control, each action needs his approval: [[SCREEN]] look at the screen, [[CLICK: x,y]] "
+             "malware or hacking tools). PC control (the app asks him when needed; looking and aiming work only while Screen sharing is ON): [[SCREEN]] look at the screen, [[CLICK: x,y]] "
              "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: ctrl+c]] "
              "[[WINDOWS]] lists open windows, [[FOCUS: name]] brings one to the front, [[ELEMENTS]] lists the buttons and boxes in "
              "the front window with exact click coordinates (use it instead of guessing), [[SAVESPOT: name]] remembers the last click "
@@ -995,9 +995,10 @@ def hush():
         winsound.PlaySound(None, 0)
 
 
-def speak(text, force=False):
+def speak(text, force=False, polite=False):
     if force or CFG.get("voice_on"):
-        hush()
+        if not polite:  # her own remarks wait their turn
+            hush()
         TTS["q"].put((TTS["gen"], text))
 
 
@@ -1230,12 +1231,28 @@ def unload_now():
 
 def hotkey_loop():
     """F12 anywhere = stop her, instantly."""
-    last = 0.0
+    last, shown = 0.0, None
     while not QUIT[0]:
         time.sleep(0.1)
-        if _f12() and time.time() - last > 2 and (S.get("playing") or S["busy"] or time.time() < TRUST[0]):
+        state = (controlling(), bool(TTS["talking"]))
+        if state != shown:
+            shown = state
+            js("window.onState&&onState(%s,%s)" % tuple(json.dumps(v) for v in state))
+        if _f12() and time.time() - last > 2 and (any(state) or S["busy"] or RP["busy"] or MIC["on"] or MIC["busy"]):
             last = time.time()
+            RP["stop"] = True
+            mic_cancel()
             stop_all()
+
+
+def asks(key):
+    """One permission setting: ask (everything), trusted (PC control is free; code and closing apps ask), full."""
+    p = CFG.get("perm", "trusted")
+    return p == "ask" or (p != "full" and key != "approve_input")
+
+
+def controlling():
+    return bool(S.get("playing") or time.time() < TRUST[0] or (S.get("ctl") and S["busy"]))
 
 
 def ask_action(title, detail, trust=False, key=""):
@@ -1249,29 +1266,24 @@ def ask_action(title, detail, trust=False, key=""):
     ev = threading.Event()
     ASK[eid] = [ev, ""]
     js("onAsk(%s,%s,%s,%s,%s)" % (json.dumps(eid), json.dumps(title), json.dumps(detail[:1500]), "true" if trust else "false",
-                                  "true" if key else "false"))
+                                  "false"))
     ev.wait(180)
     m = ASK.pop(eid, [None, ""])[1] or "deny"
     js("onAskDone(%s,%s)" % (json.dumps(eid), json.dumps(m)))
     if m == "trust":
         TRUST[0] = time.time() + 300
         notice("Control allowed for 5 minutes. Type /stop or hold F12 to take it back.")
-    if m == "always" and key:
-        CFG[key] = 0
-        if key == "approve_input":
-            TRUST[0] = time.time() + 300
-        write(CFG_FILE, json.dumps(CFG, indent=2))
-        notice("Always allowed. You can turn the question back on in Settings.")
-    return m in ("once", "trust", "always")
+    return m in ("once", "trust")
 
 
 def ctl_ok(desc):
     if _f12() or S.get("stop"):
         TRUST[0] = 0
         return False
-    if not int(CFG.get("approve_input", 1)):
-        return True
-    return ask_action("She wants to control your PC", desc, trust=True, key="approve_input")
+    ok = not asks("approve_input") or ask_action("She wants to control your PC", desc, trust=True)
+    if ok:
+        S["ctl"] = True
+    return ok
 
 
 # --- web
@@ -1539,7 +1551,7 @@ def tool_close(name):
     if len(hits) > 1:
         return "More than one match (%s). Ask him which one, or use the exact name." % ", ".join(hits[:8])
     n = hits[0]
-    if int(CFG.get("approve_close", 1)) and not ask_action("She wants to close " + n, "Unsaved work in it can be lost.", key="approve_close"):
+    if asks("approve_close") and not ask_action("She wants to close " + n, "Unsaved work in it can be lost.", key="approve_close"):
         return "He said no."
 
     def gone(secs):
@@ -1786,7 +1798,7 @@ def tool_py(code):
     exe = _pyexe()
     if not exe:
         return "No Python is installed on this PC, so scripts can't run (he can install it from python.org)."
-    if int(CFG.get("approve_python", 1)) and not ask_action("She wants to run a Python script", code[:1200], key="approve_python"):
+    if asks("approve_python") and not ask_action("She wants to run a Python script", code[:1200], key="approve_python"):
         return "He said no."
     d = os.path.join(DATA, "sandbox")
     os.makedirs(d, exist_ok=True)
@@ -1813,7 +1825,7 @@ def tool_run(arg):
     p = os.path.abspath(os.path.join(d, x))
     if not _inside(p, d) or not p.lower().endswith(".py") or not os.path.isfile(p):
         return "FAILED: no such Python file in your sandbox folder. Write it first with [[WRITE: sandbox\\name.py]]."
-    if int(CFG.get("approve_python", 1)) and not ask_action("She wants to run " + os.path.basename(p), read(p)[:1200], key="approve_python"):
+    if asks("approve_python") and not ask_action("She wants to run " + os.path.basename(p), read(p)[:1200], key="approve_python"):
         return "He said no."
     log = os.path.join(d, "_run.log")
     with open(log, "wb") as lf:
@@ -1879,7 +1891,9 @@ def tool_discord(cid):
 def tool_play(goal):
     if S.get("playing"):
         return "Already playing."
-    if int(CFG.get("approve_input", 1)) and not ask_action(
+    if not S.get("screen"):
+        return "Screen sharing is OFF, so you can't play. Ask him to press Screen first."
+    if asks("approve_input") and not ask_action(
             "She wants to take over and play / do a task", "Goal: %s\nShe looks at the screen and clicks/types for up to 5 minutes. "
             "Stop her anytime: type /stop or hold F12." % goal, key="approve_input"):
         return "He said no."
@@ -1898,6 +1912,9 @@ def play_loop(goal):
         for _ in range(max(1, int(CFG.get("play_max_steps") or 60))):
             if S.get("stop") or _f12() or time.time() > min(TRUST[0], deadline):
                 result = "he stopped me or the 5 minutes ran out"
+                break
+            if not S.get("screen"):
+                result = "screen sharing was turned off"
                 break
             img = shot_b64()
             msgs = [{"role": "system", "content": persona() + PLAY_SYS % (goal, SHOT["iw"], SHOT["ih"])}] + hist[-6:] + \
@@ -2201,14 +2218,15 @@ def tool_exec(name, arg):
         if n == "SCREEN":
             if _f12() or S.get("stop"):
                 return "He didn't allow that."
-            if int(CFG.get("approve_screen", 1)) and time.time() >= TRUST[0] and not S.get("playing") and not ask_action(
-                    "She wants to look at your screen", "One screenshot of your whole screen, only now.", key="approve_screen"):
-                return "He said no, so you can't see his screen. Don't guess what is on it."
+            if not S.get("screen"):
+                return "Screen sharing is OFF, so you can't look. Don't guess; he can press Screen if he wants you to."
             TOOL_IMGS.append(shot_b64())
             return "Screenshot attached (%dx%d pixels; give click coordinates in that space). Open windows: %s.%s" % (SHOT["iw"], SHOT["ih"], windows_text(), spots_text())
         if n == "WAIT":
             time.sleep(min(max(float(re.findall(r"[\d.]+", a or "1")[0]), 0), 10))
             return "Waited."
+        if n in ("CLICK", "DCLICK", "RCLICK", "MOVE", "DRAG", "ELEMENTS") and not S.get("screen"):
+            return "FAILED: screen sharing is OFF, so you can't aim or read the window."
         if n in CONTROL:
             return tool_control(n, a)
         if n == "PLAY":
@@ -2228,6 +2246,10 @@ def worker(model, user_text, imgs=None, auto=False):
         hush()
     full, buf, t0 = "", "", time.time()
     S["auto"], ep = auto, S.get("epoch", 0)
+    c0, S["ctl"] = S.get("cut", 0), False
+
+    def cut():
+        return S.get("stop") or S.get("cut", 0) != c0
 
     def dropped():  # her own remark, cancelled by his message or by unload
         if not (auto and S.get("epoch", 0) != ep):
@@ -2249,7 +2271,7 @@ def worker(model, user_text, imgs=None, auto=False):
         sysmsg = build_system("" if auto else user_text)
         lim, full, fixes = 3, "", 0
         for step in range(13):
-            if S.get("stop") or (auto and S.get("epoch", 0) != ep):
+            if cut() or (auto and S.get("epoch", 0) != ep):
                 break
             msgs = [{"role": "system", "content": sysmsg}] + hist
             body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
@@ -2258,7 +2280,7 @@ def worker(model, user_text, imgs=None, auto=False):
             full, buf, t0 = "", "", time.time()
             with urllib.request.urlopen(req, timeout=300) as r:
                 for line in r:
-                    if S.get("stop") or (auto and S.get("epoch", 0) != ep):
+                    if cut() or (auto and S.get("epoch", 0) != ep):
                         break
                     if not line.strip():
                         continue
@@ -2277,7 +2299,7 @@ def worker(model, user_text, imgs=None, auto=False):
                         js("onSys('Her reply was cut off because the context is full. Press Clear, or raise Context length in Settings (8192 or more).')")
             if buf and not auto:
                 js("onTok(%s)" % json.dumps(buf))
-            if S.get("stop") or (auto and S.get("epoch", 0) != ep):
+            if cut() or (auto and S.get("epoch", 0) != ep):
                 break
             blocks = BLOCK_RE.findall(full) if step < lim else []
             pers = PERSONA_RE.findall(full) if step < lim else []
@@ -2296,6 +2318,8 @@ def worker(model, user_text, imgs=None, auto=False):
             for text in pers[:1]:
                 res.append("PERSONA: " + apply_persona(text))
             for name, arg in tcalls[:6]:
+                if cut():
+                    break
                 js("onSys(%s)" % json.dumps("She used: " + name.upper() + ((" " + arg.strip()[:60]) if arg and arg.strip() else "")))
                 r = tool_exec(name, arg)
                 if r.startswith(("Failed", "No results")):
@@ -2303,7 +2327,7 @@ def worker(model, user_text, imgs=None, auto=False):
                 res.append(name.upper() + ":\n" + r)
             if any(n.upper() in CONTROL | {"SCREEN", "WAIT"} for n, _ in tcalls[:6]):
                 lim = 12
-                if any(n.upper() in CONTROL for n, _ in tcalls[:6]) and (time.time() < TRUST[0] or not int(CFG.get("approve_input", 1))):
+                if any(n.upper() in CONTROL for n, _ in tcalls[:6]) and (time.time() < TRUST[0] or not asks("approve_input")) and S.get("screen"):
                     try:
                         time.sleep(0.6)
                         TOOL_IMGS.append(shot_b64())
@@ -2337,6 +2361,11 @@ def worker(model, user_text, imgs=None, auto=False):
         return
     if dropped():
         return
+    if cut():
+        if auto:
+            S["busy"] = False
+            return
+        full = re.sub(r"\[\[[^\]]*$", "", full)
     mood = (MOOD_RE.findall(full) or [""])[-1].lower()
     full = MOOD_RE.sub("", full)
     clean = TOOL_RE.sub("", FILE_RE.sub("", BLOCK_RE.sub("", PERSONA_RE.sub("", PY_RE.sub("", SAVE_RE.sub("", full)))))).strip()
@@ -2358,10 +2387,11 @@ def worker(model, user_text, imgs=None, auto=False):
         js("onBotStart(true)")
         js("onTok(%s)" % json.dumps(clean))
     sess_add("assistant", ("[on her own] " if auto else "") + clean)
-    S["msgs"].append({"role": "assistant", "content": clean})
+    S["msgs"].append({"role": "assistant", "content": clean or "(stopped)"})
     S["last"], S["busy"] = time.time(), False
     js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"], "mood": mood}))
-    speak(clean)
+    if not cut():
+        speak(clean, polite=auto)
 
 
 UNLOAD_IGNORE = {"explorer", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "vlc", "mpv", "mpc-hc64", "wmplayer",
@@ -2960,6 +2990,14 @@ class Api(models_page.ModelsApi):
         stop_all()
         return True
 
+    def stop_reply(self):
+        S["cut"] = S.get("cut", 0) + 1
+        for w in list(ASK.values()):
+            w[1] = "deny"
+            w[0].set()
+        hush()
+        return True
+
     def model_action(self, model, load):
         try:
             if not load:
@@ -2990,7 +3028,7 @@ class Api(models_page.ModelsApi):
             return False
 
         if S.get("playing"):
-            js("onSys('She is playing right now. Type stop, press F12 or hit the Stop button to take her back.')")
+            js("onSys('She is playing right now. Type stop, press F12 or press Stop PC control to take her back.')")
             return keep()
         S["stop"] = False
         if S["busy"] and S.get("auto"):
@@ -3034,14 +3072,18 @@ class Api(models_page.ModelsApi):
         return bool(loaded_model())
 
     def flags(self):
-        return {"quiet": bool(CFG.get("quiet")), "screen": bool(S["screen"])}
+        return {"quiet": bool(CFG.get("quiet")), "screen": bool(S["screen"]), "mute": not CFG.get("voice_on")}
 
     def set_flag(self, name, val):
         if name == "quiet":
             CFG["quiet"] = bool(val)
             write(CFG_FILE, json.dumps(CFG, indent=2))
+        elif name == "mute":
+            self.save_cfg({"voice_on": not val})
         elif name == "screen":
             S["screen"] = bool(val)
+            if not val and S["busy"] and S.get("auto"):
+                S["epoch"] = S.get("epoch", 0) + 1  # drop a glance already under way
             js("onSys(%s)" % json.dumps(
                 "Screen sharing ON. She looks at your main screen about every %d s and may comment. Click the eye "
                 "again to stop." % int(CFG.get("screen_every_s") or 60) if val else "Screen sharing OFF."))
@@ -3261,7 +3303,7 @@ window.faceFail=m=>{if(window.add)add('sys',m)};"""
 
 SHARED_JS = r"""let micT=0,micSec=0;
 window.onMic=state=>{
- $('#bmic').innerHTML=state==='rec'?'&#128308;':state==='think'?'&#8987;':'&#127908;';
+ $('#bmic').innerHTML=(state==='rec'?'&#128308;':state==='think'?'&#8987;':'&#127908;')+($('#bmic').dataset.l||'');
  clearInterval(micT);let m=$('#micbar');if(m)m.remove();if(!state)return;
  m=document.createElement('div');m.id='micbar';m.style.cssText='display:flex;align-items:center;gap:8px;padding:6px 12px;font-size:12.5px';
  const t=document.createElement('span');t.style.flex='1';m.appendChild(t);
@@ -3275,10 +3317,18 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#micbar')){e.pre
 let pending=[],scr=false;
 function renderPend(){const p=$('#pend');p.innerHTML='';pending.forEach((u,i)=>{const d=document.createElement('div');d.className='pi';d.innerHTML='<img src="'+u+'"><b>x</b>';d.querySelector('b').onclick=()=>{pending.splice(i,1);renderPend()};p.appendChild(d)})}
 function addFiles(fs){[...fs].filter(f=>f.type.startsWith('image/')).slice(0,4).forEach(f=>{const r=new FileReader();r.onload=()=>{if(pending.length<4){pending.push(r.result);renderPend()}};r.readAsDataURL(f)})}
-function updFlags(){$('#bscr').classList.toggle('on',scr);$('#bquiet').classList.toggle('on',!!CFG.quiet)}
-window.onFlags=f=>{CFG.quiet=f.quiet;scr=f.screen;updFlags()};
+function updFlags(){$('#bscr').classList.toggle('on',scr);$('#bmute').classList.toggle('on',CFG.voice_on===false);$('#mtalk').textContent=(CFG.quiet?'\u2003 ':'\u2713 ')+'Talks on her own';const v=$('#v_on');if(v)v.checked=CFG.voice_on!==false}
+window.onFlags=f=>{CFG.quiet=f.quiet;CFG.voice_on=!f.mute;scr=f.screen;updFlags()};
+let talking=false,stopMode=false;
+window.onState=(ctl,t)=>{$('#bctl').style.display=ctl?'':'none';talking=t};
+function updSend(){const s=busy||(talking&&!$('#in').value.trim()&&!pending.length);if(s===stopMode)return;stopMode=s;const b=$('#bsend');b.innerHTML=s?b.dataset.stop:b.dataset.send}
 function wireShared(){$('#battach').onclick=()=>$('#file').click();$('#file').onchange=e=>{addFiles(e.target.files);e.target.value=''};
- $('#bscr').onclick=()=>A().set_flag('screen',!scr);$('#bquiet').onclick=()=>A().set_flag('quiet',!CFG.quiet);
+ $('#bscr').onclick=()=>A().set_flag('screen',!scr);$('#bmute').onclick=()=>A().set_flag('mute',CFG.voice_on!==false);
+ $('#bsend').onclick=()=>stopMode?A().stop_reply():send();setInterval(updSend,150);$('#bctl').onclick=()=>A().stop_all();
+ $('#bmore').onclick=e=>{e.stopPropagation();const m=$('#more');m.style.display=m.style.display==='block'?'none':'block'};
+ document.addEventListener('click',()=>$('#more').style.display='none');
+ $('#mtalk').onclick=()=>A().set_flag('quiet',!CFG.quiet);
+ $('#mclr').onclick=async()=>{const q='She forgets this conversation.';if(typeof ask==='function'?await ask('Clear chat?',q,{ok:'Clear'}):confirm('Clear chat? '+q)){A().clear();$('#log').innerHTML=''}};
  $('#in').addEventListener('paste',e=>{const fs=[...(e.clipboardData.items||[])].filter(i=>i.type.startsWith('image/')).map(i=>i.getAsFile());if(fs.length){e.preventDefault();addFiles(fs)}});
  document.addEventListener('dragover',e=>e.preventDefault());document.addEventListener('drop',e=>{e.preventDefault();addFiles(e.dataTransfer.files)})}
 
@@ -3393,6 +3443,8 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 .typing:empty::after{content:"\25CF\25CF\25CF";letter-spacing:3px;color:var(--mute);animation:blink 1.2s infinite}
 @keyframes blink{50%{opacity:.25}}
 .bar{position:relative;display:flex;gap:10px;align-items:flex-end;padding:8px 8px 8px 16px;margin-top:10px;border-radius:24px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(var(--blur))}
+#more{display:none;position:absolute;right:8px;bottom:calc(100% + 6px);padding:6px;border-radius:14px;background:rgba(16,14,28,.97);border:1px solid var(--line);z-index:20}
+#more button{display:block;width:100%;text-align:left;background:none;border:0;color:var(--text);padding:6px 10px;cursor:pointer;white-space:nowrap;font:inherit;font-size:13px}
 #emo{display:none;position:absolute;left:8px;bottom:calc(100% + 6px);min-width:200px;max-width:92%;padding:6px;border-radius:14px;background:rgba(16,14,28,.97);border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.5);z-index:20}
 #emo .eo{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:9px;font-size:13px;cursor:pointer;white-space:nowrap}
 #emo .eo span{font-size:18px}
@@ -3444,10 +3496,9 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
 <div class="app"><nav class="side" id="nav"></nav><main class="views">
  <section class="view" id="v-chat"><div id="log"></div>
   <div id="pend"></div>
-  <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (you can also paste or drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
+  <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (you can also paste or drop one)">&#128206; Attach</button><input type="file" id="file" accept="image/*" multiple hidden>
   <textarea id="in" rows="1" placeholder="Message..."></textarea>
-  <button class="btn" id="bscr" title="Share your screen with her">&#128065; Screen</button><button class="btn" id="bquiet" title="Quiet mode: she won't talk on her own">&#128263; Quiet</button>
-  <button class="btn mic" id="bmic" title="Talk to her (click, speak, click again)">&#127908;</button><button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632; Stop</button><button class="btn pri" id="bsend">Send</button><button class="btn" id="bclr">Clear</button></div></section>
+  <button class="btn" id="bscr" title="Share your screen with her">&#128065; Screen</button><button class="btn mic" id="bmic" data-l=" Mic" title="Talk to her (click, speak, click again)">&#127908; Mic</button><button class="btn" id="bmute" title="Mute her voice">&#128263; Mute</button><button class="btn" id="bctl" style="display:none;color:#ff8a8a">&#9632; Stop PC control</button><button class="btn pri" id="bsend" data-send="Send" data-stop="&#9632; Stop">Send</button><button class="btn" id="bmore" title="More">&#8943;</button><div id="more"><button id="mtalk">Talks on her own</button><button id="mclr">Clear chat</button></div></div></section>
  <section class="view" id="v-rp"><h2>C.AI Roleplay</h2>
   <div class="rpbox" id="rp-list"><div class="tools" style="margin-bottom:14px"><button class="btn pri" id="rp-new">+ New story</button><button class="btn" id="rp-pers">&#128100; Personas</button></div><div id="rp-cards"></div></div>
   <div class="rpbox" id="rp-form"><div class="panel" id="rf" style="max-width:760px"><input type="hidden" id="rf-id">
@@ -3527,7 +3578,7 @@ const NAV=[['rp','C.AI','<path d="M12 3l2.4 5 5.6.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.
 ['models','Models','<path d="M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/>'],
 ['cus','Customize','<path d="M4 6h8M18 6h2M4 12h2M12 12h8M4 18h10M20 18h0"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'],
 ['set','Settings','<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>']];
-const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['unload_apps','Unload her when these programs run (names, comma separated)'],['unload_fullscreen','Unload for fullscreen games (1 = on, 0 = off)'],['approve_input','Ask before she controls mouse and keyboard (1 = ask, 0 = never ask)'],['approve_close','Ask before she closes a program (1 = ask, 0 = never ask)'],['approve_python','Ask before she runs Python scripts (1 = ask, 0 = never ask)'],['approve_screen','Ask before she looks at your screen (1 = ask, 0 = never ask)'],['play_max_steps','Max steps when she plays (one screenshot each)'],['discord_token','Discord bot token (to read Discord channels)'],['repo','GitHub repo for updates']];
+const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['unload_apps','Unload her when these programs run (names, comma separated)'],['unload_fullscreen','Unload for fullscreen games (1 = on, 0 = off)'],['play_max_steps','Max steps when she plays (one screenshot each)'],['discord_token','Discord bot token (to read Discord channels)'],['repo','GitHub repo for updates']];
 const STR=['repo','unload_apps','discord_token'];
 let CFG={},raw='',botEl=null,busy=false,memCur=null;
 //FACE//
@@ -3599,7 +3650,7 @@ $('#rs-auto').onclick=()=>{RPAUTO=!RPAUTO;RPN=0;rpAutoBtn();if(RPAUTO&&!RPBUSY)r
 $('#rp-in').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();rpSend()}});
 window.askEdit=async(id,path,diff,isNew)=>{const ok=await ask(isNew?'She wants to create a file':'She wants to edit a file','<b>'+esc(path)+'</b><pre style="max-height:260px;overflow:auto;white-space:pre-wrap;font-size:12px;margin-top:8px;text-align:left">'+esc(diff)+'</pre>',{ok:'Allow'});A().edit_answer(id,!!ok)};
 window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw)+workStatus(raw);scroll()};
-window.onDone=p=>{mood=p.mood||'';if(!botEl)return;{const i=botEl.previousSibling;if(i&&i.classList&&i.classList.contains('mav'))i.src=SP[mood]||SP.idle};if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;(p.saved||[]).forEach(f=>add('sys','memory saved → '+f));
+window.onDone=p=>{mood=p.mood||'';if(!botEl)return;{const i=botEl.previousSibling;if(i&&i.classList&&i.classList.contains('mav'))i.src=SP[mood]||SP.idle};if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};botEl.classList.remove('typing');botEl.textContent=p.text;if(!p.text)botEl.remove();(p.saved||[]).forEach(f=>add('sys','memory saved → '+f));
  if(CFG.ui.stats&&p.tps)add('sys',p.tps.toFixed(1)+' tokens/s');busy=false;setTimeout(setFace,400)};
 window.onErr=e=>{busy=false;setFace();if(!botEl)return;botEl.classList.remove('typing');botEl.textContent='⚠ '+e};
 
@@ -3686,9 +3737,10 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  A().mics().then(l=>{const m=$('#v_mic');['',...l].forEach(n=>m.add(new Option(n||'Windows default',n)));m.value=CFG.mic_device});
  $('#v_mic').onchange=e=>vset('mic_device',e.target.value);$('#v_key').value=CFG.mic_key;$('#v_key').onchange=e=>vset('mic_key',e.target.value);
  FIELDS.forEach(([k,l])=>{const r=document.createElement('div');r.className='row';r.innerHTML=`<span>${l}</span><input class="in" id="s_${k}" style="width:${STR.includes(k)?260:110}px">`;$('#fields').appendChild(r);$('#s_'+k).value=CFG[k]});
+ {const r=document.createElement('div');r.className='row';r.innerHTML='<span>Permissions</span><select class="sel" id="s_perm"><option value="ask">Ask me</option><option value="trusted">Trusted (asks to run code or close apps)</option><option value="full">Full auto</option></select>';$('#fields').appendChild(r);const e=$('#s_perm');e.value=CFG.perm||'trusted';e.onchange=()=>{CFG.perm=e.value;A().save_cfg({perm:e.value})}}
  $('#ssave').onclick=()=>{const p={};FIELDS.forEach(([k])=>{const v=$('#s_'+k).value.trim();p[k]=STR.includes(k)?v:Number(v)});
   if(FIELDS.some(([k])=>!STR.includes(k)&&isNaN(p[k]))){toast('Numbers only in the numeric fields');return}Object.assign(CFG,p);A().save_cfg(p);toast('Settings saved')};
- $('#bsend').onclick=send;$('#bstop').onclick=()=>A().stop_all();$('#bmic').onclick=()=>A().mic_toggle();$('#bclr').onclick=()=>{A().clear();$('#log').innerHTML=''};
+ $('#bmic').onclick=()=>A().mic_toggle();
  $('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
  $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,140)+'px'};
  $('#bref').onclick=refreshModels;$('#bload').onclick=()=>act(true);$('#bunl').onclick=()=>act(false);
@@ -3746,6 +3798,8 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
 #pend .pi{position:relative}#pend img{height:44px;border-radius:8px;display:block}
 #pend b{position:absolute;top:-6px;right:-6px;cursor:pointer;background:#e5484d;border-radius:50%;width:16px;height:16px;text-align:center;font-size:10px;line-height:16px}
 .bar{position:relative;display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 10px 12px}
+#more{display:none;position:absolute;right:8px;bottom:calc(100% + 6px);padding:6px;border-radius:14px;background:rgba(16,14,28,.97);border:1px solid var(--line);z-index:20}
+#more button{display:block;width:100%;text-align:left;background:none;border:0;color:var(--text);padding:6px 10px;cursor:pointer;white-space:nowrap;font:inherit;font-size:13px}
 #emo{display:none;position:absolute;left:8px;bottom:calc(100% + 6px);min-width:200px;max-width:92%;padding:6px;border-radius:14px;background:rgba(16,14,28,.97);border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.5);z-index:20}
 #emo .eo{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:9px;font-size:13px;cursor:pointer;white-space:nowrap}
 #emo .eo span{font-size:18px}
@@ -3764,7 +3818,7 @@ body.open #panel{opacity:1;transform:none;pointer-events:auto}
  <div id="pend"></div>
  <div class="bar"><div id="emo"></div><button class="btn" id="battach" title="Send an image (or paste / drop one)">&#128206;</button><input type="file" id="file" accept="image/*" multiple hidden>
  <textarea id="in" rows="1" placeholder="Message..."></textarea>
- <button class="btn" id="bscr" title="Share your screen with her">&#128065;</button><button class="btn" id="bquiet" title="Quiet mode">&#128263;</button><button class="btn mic" id="bmic" title="Talk to her (click, speak, click again)">&#127908;</button><button class="btn" id="bstop" title="Stop her now (or press F12)" style="color:#ff8a8a">&#9632;</button><button class="btn pri" id="bsend">&#10148;</button></div>
+ <button class="btn" id="bscr" title="Share your screen with her">&#128065;</button><button class="btn mic" id="bmic" data-l="" title="Talk to her (click, speak, click again)">&#127908;</button><button class="btn" id="bmute" title="Mute her voice">&#128263;</button><button class="btn" id="bctl" style="display:none;color:#ff8a8a">&#9632; Stop PC control</button><button class="btn pri" id="bsend" title="Send / stop reply" data-send="&#10148;" data-stop="&#9632;">&#10148;</button><button class="btn" id="bmore" title="More">&#8943;</button><div id="more"><button id="mtalk">Talks on her own</button><button id="mclr">Clear chat</button></div></div>
 </div>
 <script>
 const $=s=>document.querySelector(s),A=()=>window.pywebview.api;
@@ -3813,7 +3867,7 @@ async function init(){const b=await A().boot();CFG=b.cfg;const r=document.docume
  document.addEventListener('mouseup',e=>{if(dn&&!drag&&e.button===0){opened?closePanel():openPanel()}dn=null;drag=false});
  av.addEventListener('contextmenu',e=>{e.preventDefault();A().show_main()});
  $('#mx').onclick=closePanel;$('#mopen').onclick=()=>A().show_main();$('#mquit').onclick=()=>A().quit_app();
- $('#bsend').onclick=send;$('#bstop').onclick=()=>A().stop_all();$('#bmic').onclick=()=>A().mic_toggle();$('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
+ $('#bmic').onclick=()=>A().mic_toggle();$('#in').onkeydown=e=>{if(emoKey(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}armClose()};
  $('#in').oninput=e=>{emoInput(e.target);e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,90)+'px'};miniShape()}
 window.addEventListener('pywebviewready',init);
 </script></body></html>"""
