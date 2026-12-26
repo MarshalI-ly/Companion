@@ -773,6 +773,8 @@ def file_tool(kind, path):
 # ---------------------------------------------------------------- tools (search, reminders, PC control, scripts, chats)
 TOOL_NAMES = ("WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
               "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|SWITCH|PICTURE")
+# small models often close a tag with one ] instead of two, then nothing runs
+SHORT_RE = re.compile(r"(\[\[\s*(?:" + TOOL_NAMES + r")\s*:[^\[\]]*)\](?!\])", re.I)
 TOOL_RE = re.compile(r"\[\[\s*(" + TOOL_NAMES + r")\s*(?::\s*(.*?))?\s*\]\]", re.I | re.S)
 PY_RE = re.compile(r"\[\[\s*PY\s*\]\]\n?(.*?)\[\[\s*/\s*PY\s*\]\]", re.S | re.I)
 CONTROL = {"CLICK", "DCLICK", "RCLICK", "MOVE", "DRAG", "SCROLL", "TYPE", "KEY", "HOLD", "FOCUS", "SPOT"}
@@ -814,7 +816,7 @@ PICTURE_DOC = ("\nYou CAN make pictures. [[PICTURE: detailed prompt]] makes one 
                "attached to his latest message: call them image 1 and image 2 in the prompt, image 1 sets the size and is the "
                "one being edited. To copy a pose or art style, image 1 should be the picture with that pose and style, and the "
                "prompt replaces its character with the one from image 2; if he attached them the other way round, ask him to "
-               "swap the order. Add | reuse after the prompt to use the images from his earlier request again. No video.\n")
+               "swap the order. The app itself asks him for permission every time, so never ask in chat, just write the tag, closed with two brackets ]]. Never say you are making a picture unless that same reply has the tag. Add | reuse after the prompt to use the images from his earlier request again. No video.\n")
 
 
 def tool_picture(arg, ask=True):
@@ -2410,6 +2412,7 @@ def _reply(model, user_text, imgs, auto, swap):
                 js("onTok(%s)" % json.dumps(buf))
             if cut() or (auto and S.get("epoch", 0) != ep):
                 break
+            full = SHORT_RE.sub(r"\1]]", full)
             blocks = BLOCK_RE.findall(full) if step < lim else []
             pers = PERSONA_RE.findall(full) if step < lim else []
             pys = PY_RE.findall(full) if step < lim else []
