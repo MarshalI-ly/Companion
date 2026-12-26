@@ -772,7 +772,7 @@ def file_tool(kind, path):
 
 # ---------------------------------------------------------------- tools (search, reminders, PC control, scripts, chats)
 TOOL_NAMES = ("WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
-              "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|SWITCH|PICTURE")
+              "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|SWITCH|PICTURE|DM")
 # small models often close a tag with one ] instead of two, then nothing runs
 SHORT_RE = re.compile(r"(\[\[\s*(?:" + TOOL_NAMES + r")\s*:[^\[\]]*)\](?!\])", re.I)
 TOOL_RE = re.compile(r"\[\[\s*(" + TOOL_NAMES + r")\s*(?::\s*(.*?))?\s*\]\]", re.I | re.S)
@@ -845,8 +845,59 @@ def tool_picture(arg, ask=True):
         return msg
 
 
+def tool_dm(arg):
+    if S.get("auto"):
+        return "Only when he asks."
+    name, _, msg = arg.partition("|")
+    name, msg = name.strip().lstrip("@"), " ".join(msg.split())
+    if not name or not msg:
+        return "Write it as name | message."
+
+    def step(ok=True):
+        if _f12() or S.get("stop"):
+            raise RuntimeError("stopped")
+        if not ok or "discord" not in _fg()[2]:
+            raise RuntimeError("Discord is not in front. Open it and try again.")
+
+    try:
+        tool_focus("discord")
+        step()
+        tool_key("ctrl+k")
+        time.sleep(0.8)
+        step()
+        _type(name)
+        time.sleep(1.2)
+        step()
+        tool_key("enter")
+        time.sleep(1.2)
+        step()
+        _type(msg)
+        h = _fg()[0]
+        # a Windows box on top of Discord, so he can see which chat is open
+        yes = ctypes.windll.user32.MessageBoxW(None, "Send this to %s?\n\n%s\n\nCheck the chat behind this box is the right one."
+                                               % (name, msg[:500]), APP_NAME, 0x4 | 0x20 | 0x100 | 0x40000 | 0x10000) == 6
+        if not yes:
+            return "Not sent, he said no. The text is still in the Discord message box."
+        _refocus(h)
+        step()
+        tool_key("enter")
+        return "Sent to %s: %s" % (name, msg)
+    except Exception as e:
+        return "Not sent: %s" % e
+
+
+HONEST_DOC = ("\n# Being honest\nYou only do something by writing its tag. Saying 'I'm doing it' does nothing. So either write the tag in "
+              "that same reply, or say plainly 'I didn't do it' and why. Never say it is done, sent or visible unless a result says so. "
+              "If you don't know or can't see something, say so. If he asks for something unclear, ask one short question.\n"
+              "To message someone on Discord always use [[DM: name | message]] (it asks him before sending); never click or type your "
+              "way there yourself.\n")
+# a reply that promises an action; flagged when no tool ran
+CLAIM_RE = re.compile(r"\b(i[\u2019']?m|i am|i[\u2019']?ll|i will|let me)\b[^.!?\n]{0,60}?\b(send|drop|open|mov|head|navigat|click|typ|switch|"
+                      r"generat|clos|hop|proceed|do(?:ing)? it)", re.I)
+
+
 def tools_doc():
-    return TOOLS_DOC + PICTURE_DOC + "Now: " + datetime.now().strftime("%A %d %B %Y, %H:%M") + " (his local time).\n\n"
+    return TOOLS_DOC + PICTURE_DOC + HONEST_DOC + "Now: " + datetime.now().strftime("%A %d %B %Y, %H:%M") + " (his local time).\n\n"
 
 
 def _f12():
@@ -1789,9 +1840,43 @@ def tool_hold(arg):
     return "Held %s for %.1fs" % (k.strip(), sec)
 
 
+TYPED = threading.local()  # set while he types /type, /key or /hold himself
+KEYS = ("TYPE", "KEY", "HOLD")
+
+
+def _fg():
+    """(window handle, process id, program name) of the window in front."""
+    try:
+        u = ctypes.windll.user32
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        h, pid = u.GetForegroundWindow(), ctypes.c_ulong()
+        u.GetWindowThreadProcessId(ctypes.c_void_p(h), ctypes.byref(pid))
+        return h, pid.value, psutil.Process(pid.value).name().lower()
+    except Exception:
+        return None, 0, ""
+
+
+def _refocus(h):
+    """Clicking an approval brings her app forward, so put his window back."""
+    if h and _fg()[0] != h:
+        ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(h))
+        time.sleep(0.4)
+
+
 def tool_control(n, a):
     fg = _fg_window() if n in ("TYPE", "KEY", "HOLD") else ""
-    if not ctl_ok("%s %s" % (n, a) + ("\nFocused window right now: " + fg if fg else "")):
+    what = "%s %s" % (n, a) + ("\nFocused window right now: " + fg if fg else "")
+    if n in KEYS:
+        h, pid, _ = _fg()
+        if pid == os.getpid() and not getattr(TYPED, "on", False):
+            return "FAILED: your own app is in front, so nothing was typed. Use [[FOCUS: name]] to open the right window first."
+        if CFG.get("perm") != "full" and not getattr(TYPED, "on", False):
+            if not ask_action("She wants to type / press keys", what, trust=True):
+                return "He didn't allow that."
+            _refocus(h)
+        if _fg()[1] == os.getpid():
+            return "FAILED: your own app is in front, so nothing was typed."
+    if not ctl_ok(what):
         return "He didn't allow that (or pressed stop)."
     if n == "CLICK":
         _click(*_pt(a))
@@ -1931,7 +2016,7 @@ def tool_play(goal):
         return "Already playing."
     if not S.get("screen"):
         return "Screen sharing is OFF, so you can't play. Ask him to press Screen first."
-    if asks("approve_input") and not ask_action(
+    if CFG.get("perm") != "full" and not ask_action(
             "She wants to take over and play / do a task", "Goal: %s\nShe looks at the screen and clicks/types for up to 5 minutes. "
             "Stop her anytime: type /stop or hold F12." % goal, key="approve_input"):
         return "He said no."
@@ -2219,6 +2304,8 @@ def tool_exec(name, arg):
     try:
         if n == "PICTURE":
             return tool_picture(a)
+        if n == "DM":
+            return tool_dm(a)
         if n == "SEARCH":
             return tool_search(a)
         if n == "SAVESPOT":
@@ -2378,7 +2465,7 @@ def _reply(model, user_text, imgs, auto, swap):
             hist = hist[:-1] + [dict(hist[-1], images=imgs)]
         base = build_system("" if auto else user_text)
         sysmsg = base + ("" if auto else models_doc(model))
-        lim, full, fixes = 3, "", 0
+        lim, full, fixes, acted = 3, "", 0, False
         for step in range(13):
             if cut() or (auto and S.get("epoch", 0) != ep):
                 break
@@ -2421,7 +2508,7 @@ def _reply(model, user_text, imgs, auto, swap):
             tcalls = TOOL_RE.findall(scan) if step < lim else []
             if not (calls or blocks or pers or pys or tcalls):
                 break
-            res = []
+            res, acted = [], True
             want = next((a for n, a in tcalls if n.upper() == "SWITCH"), None)
             if want is not None:  # nothing else runs from this reply; the chosen model does the work
                 if auto or swap:
@@ -2509,10 +2596,15 @@ def _reply(model, user_text, imgs, auto, swap):
                           else "(you decided to say something on your own)"})
         js("onBotStart(true)")
         js("onTok(%s)" % json.dumps(clean))
+    empty = not auto and not acted and bool(CLAIM_RE.search(clean))
     sess_add("assistant", ("[on her own] " if auto else "") + clean)
     S["msgs"].append({"role": "assistant", "content": clean or "(stopped)"})
+    if empty:  # also goes into her history, so she knows next turn
+        S["msgs"].append({"role": "user", "content": "[Automatic, not from him: that reply used no tool, so nothing was done.]"})
     S["last"], S["busy"] = time.time(), False
     js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"], "mood": mood}))
+    if empty:
+        js("onSys('Nothing was actually done: she did not use any tool in that reply.')")
     if not cut():
         speak(clean, polite=auto)
 
@@ -2881,7 +2973,8 @@ CMDS = (
                              ("switch", "<model>", "change the chat model"), ("models", "", "list installed models"))),
     ("Web and info", (("search", "<words>", "web search"), ("web", "<url>", "read a web page"), ("weather", "<place>", "forecast"),
                       ("time", "", "date and time"), ("sysinfo", "", "CPU, RAM, GPU"), ("twitch", "<channel>", "read live chat"),
-                      ("discord", "<channel id>", "last messages"))),
+                      ("discord", "<channel id>", "last messages"),
+                      ("dm", "<name> <message>  (or name | message)", "message someone on Discord, asks before sending"))),
     ("Apps and files", (("open", "<app, folder or url>", "open it"), ("close", "<app>", "close an app"), ("procs", "", "running apps"),
                         ("windows", "", "open windows"), ("focus", "<window>", "bring a window to the front"),
                         ("ls", "<folder or drives>", "list a folder"), ("read", "<file>", "read a text file"),
@@ -2935,10 +3028,16 @@ def run_cmd(name, arg):
         return "Screen sharing is " + ("ON" if S.get("screen") else "OFF")
     if name == "py":
         return tool_py(arg)
+    if name == "dm" and "|" not in arg:
+        arg = " | ".join(arg.split(None, 1))
     if name.upper() in DELAYED:
         js("onSys('Starting in 3 seconds, click the window you want.')")
         time.sleep(3)
-    return tool_exec(name, arg)
+    TYPED.on = True
+    try:
+        return tool_exec(name, arg)
+    finally:
+        TYPED.on = False
 
 
 class Api(models_page.ModelsApi):
