@@ -4,6 +4,7 @@ import urllib.error, urllib.request, webbrowser
 from datetime import datetime, timedelta
 import base64, io, shutil, atexit, difflib
 import models_page
+import picture
 import random
 import uuid
 import queue, wave
@@ -771,7 +772,7 @@ def file_tool(kind, path):
 
 # ---------------------------------------------------------------- tools (search, reminders, PC control, scripts, chats)
 TOOL_NAMES = ("WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
-              "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD")
+              "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|SWITCH|PICTURE")
 TOOL_RE = re.compile(r"\[\[\s*(" + TOOL_NAMES + r")\s*(?::\s*(.*?))?\s*\]\]", re.I | re.S)
 PY_RE = re.compile(r"\[\[\s*PY\s*\]\]\n?(.*?)\[\[\s*/\s*PY\s*\]\]", re.S | re.I)
 CONTROL = {"CLICK", "DCLICK", "RCLICK", "MOVE", "DRAG", "SCROLL", "TYPE", "KEY", "HOLD", "FOCUS", "SPOT"}
@@ -807,8 +808,41 @@ TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs i
              "get a fresh screenshot, so chain several actions in one reply. Only use tools when they help or he asks. Windows tips: to close or end an app use [[CLOSE: name]] (it force-closes and tells you if it worked; [[PROCS]] lists exact names), never Task Manager, and only say it is closed if the result says so; first check what is already open (the open windows are listed for you, or use [[WINDOWS]]) and switch to it with [[FOCUS: name]], e.g. [[FOCUS: discord]]; only launch an app that is not open, with [[KEY: win]], [[TYPE: its name]], [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him. Use keyboard shortcuts when you know them (Discord: ctrl+k opens the quick switcher, type a name, then enter). Before you TYPE or press enter, check the focused window is the right app and click the right text box first; never type into the wrong window.\n")
 
 
+PICTURE_DOC = ("[[PICTURE: detailed prompt]] makes a picture on his PC (he is asked first, takes a few minutes). It uses the images "
+               "attached to his latest message: call them image 1 and image 2 in the prompt, image 1 sets the size and is the "
+               "one being edited. To copy a pose or art style, image 1 should be the picture with that pose and style, and the "
+               "prompt replaces its character with the one from image 2; if he attached them the other way round, ask him to "
+               "swap the order. Add | reuse after the prompt to use the images from his earlier request again. No video.\n")
+
+
+def tool_picture(arg):
+    if S.get("auto"):
+        return "Only when he asks."
+    prompt, _, flag = (p.strip() for p in arg.rpartition("|")) if arg.lower().endswith("reuse") else (arg.strip(), "", "")
+    refs = (S.get("lastpics") if flag else S.get("pics")) or []
+    if not prompt:
+        return "Write what the picture should show."
+    if not ask_action("She wants to make a picture", "%s\nUsing %d of your images. Her chat model unloads while it works."
+                      % (prompt[:600], min(len(refs), 2))):
+        return "He said no."
+    try:
+        m = loaded_model()
+        if m:  # both don't fit in memory together
+            http_json(OLLAMA + "/api/generate", {"model": m, "keep_alive": 0}, timeout=60)
+        js("onSys('Making the picture. Hold F12 to cancel.')")
+        path = picture.make(prompt, [base64.b64decode(b) for b in refs], os.path.join(DATA, "pictures"),
+                            lambda: bool(S.get("stop")) or _f12())
+        with open(path, "rb") as f:
+            js("onPic(%s)" % json.dumps("data:image/png;base64," + base64.b64encode(f.read()).decode()))
+        return "Done. He can see it in the chat. It is saved as " + path
+    except Exception as e:
+        msg = "Could not make the picture: %s" % e
+        js("onSys(%s)" % json.dumps(msg[:300]))
+        return msg
+
+
 def tools_doc():
-    return TOOLS_DOC + "Now: " + datetime.now().strftime("%A %d %B %Y, %H:%M") + " (his local time).\n\n"
+    return TOOLS_DOC + PICTURE_DOC + "Now: " + datetime.now().strftime("%A %d %B %Y, %H:%M") + " (his local time).\n\n"
 
 
 def _f12():
@@ -2179,6 +2213,8 @@ def tool_elements(filt=""):
 def tool_exec(name, arg):
     n, a = name.upper(), (arg or "").strip()
     try:
+        if n == "PICTURE":
+            return tool_picture(a)
         if n == "SEARCH":
             return tool_search(a)
         if n == "SAVESPOT":
@@ -2241,7 +2277,75 @@ def tool_exec(name, arg):
 
 
 
+# ---- borrowing another installed model for one reply (always asks him first)
+VISION = {}
+
+
+def can_see(model):
+    if model not in VISION:
+        try:
+            VISION[model] = "vision" in (http_json(OLLAMA + "/api/show", {"model": model}, timeout=10).get("capabilities") or [])
+        except Exception:
+            return True  # unknown: leave the images in and try again next time
+    return VISION[model]
+
+
+def chat_models():
+    try:
+        names = [m["name"] for m in http_json(OLLAMA + "/api/tags", timeout=4).get("models", [])]
+    except Exception:
+        return []
+    return [n for n in names if "embed" not in n.lower() and not n.startswith("bge-")]
+
+
+def models_doc(current):
+    others = [n for n in chat_models() if n != current]
+    if not others:
+        return ""
+    rows = "\n".join("- %s: %s" % (n, models_page.CAN.get(n.removesuffix(":latest"), "no description")) for n in others)
+    return ("\n# Other models on his PC\nYou are running on %s. These are also installed:\n%s\nIf one of them is clearly much "
+            "better for what he just asked (a real coding job, reading a picture or screenshot closely), write only "
+            "[[SWITCH: model name | short reason]] and nothing else. He is asked first. Don't switch for normal chat. "
+            "None of these can make pictures, video or 3D models, so never claim a switch would.\n" % (current, rows))
+
+
+def switch_model(current, arg):
+    """Returns (model to use from now on, what to tell her)."""
+    want, _, why = (p.strip() for p in (arg or "").partition("|"))
+    names = chat_models()
+    new = next((n for n in names if n.lower() in (want.lower(), want.lower() + ":latest")), "")
+    if not new or new == current:
+        return current, "FAILED: '%s' is not another installed model. Answer with the one you are." % want
+    if not ask_action("She wants to switch model for this", "%s -> %s\n%s" % (current, new, why[:200])):
+        return current, "He said no. Do it yourself as well as you can."
+    try:  # free the VRAM first: two models don't fit together
+        http_json(OLLAMA + "/api/generate", {"model": current, "keep_alive": 0}, timeout=60)
+    except Exception:
+        pass
+    js("onSys(%s)" % json.dumps("Switched to %s for this one. Loading it can take a moment." % new))
+    return new, "Switched. You are now running on %s. Do what he asked." % new
+
+
+def switch_back(borrowed, normal):
+    try:
+        http_json(OLLAMA + "/api/generate", {"model": borrowed, "keep_alive": 0}, timeout=60)
+        if not S.get("asleep"):
+            http_json(OLLAMA + "/api/generate", {"model": normal, "keep_alive": keep_alive(),
+                      "options": {"num_ctx": int(CFG["num_ctx"])}}, timeout=300)
+    except Exception:
+        pass
+
+
 def worker(model, user_text, imgs=None, auto=False):
+    swap = {}
+    try:
+        _reply(model, user_text, imgs, auto, swap)
+    finally:
+        if swap and not S.get("playing"):
+            threading.Thread(target=switch_back, args=(swap["to"], model), daemon=True).start()
+
+
+def _reply(model, user_text, imgs, auto, swap):
     if not auto:
         hush()
     full, buf, t0 = "", "", time.time()
@@ -2268,12 +2372,15 @@ def worker(model, user_text, imgs=None, auto=False):
             hist = hist + [{"role": "user", "content": user_text, **({"images": imgs} if imgs else {})}]
         elif imgs and hist:
             hist = hist[:-1] + [dict(hist[-1], images=imgs)]
-        sysmsg = build_system("" if auto else user_text)
+        base = build_system("" if auto else user_text)
+        sysmsg = base + ("" if auto else models_doc(model))
         lim, full, fixes = 3, "", 0
         for step in range(13):
             if cut() or (auto and S.get("epoch", 0) != ep):
                 break
             msgs = [{"role": "system", "content": sysmsg}] + hist
+            if not can_see(model):  # a text-only model rejects the whole request if it gets a picture
+                msgs = [{k: v for k, v in m.items() if k != "images"} for m in msgs]
             body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
                     "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
             req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), UA)
@@ -2310,6 +2417,17 @@ def worker(model, user_text, imgs=None, auto=False):
             if not (calls or blocks or pers or pys or tcalls):
                 break
             res = []
+            want = next((a for n, a in tcalls if n.upper() == "SWITCH"), None)
+            if want is not None:  # nothing else runs from this reply; the chosen model does the work
+                if auto or swap:
+                    note = "FAILED: you can't switch now. Answer with the model you are on."
+                else:
+                    new, note = switch_model(model, want)
+                    if new != model:
+                        swap["to"], model = new, new
+                        sysmsg = base
+                calls, blocks, pers, pys, tcalls = [], [], [], [], []
+                res.append("SWITCH:\n" + note)
             for kind, path in calls[:3]:
                 js("onSys(%s)" % json.dumps("She looked at: " + path.strip()))
                 res.append(kind.upper() + " " + path.strip() + ":\n" + file_tool(kind, path))
@@ -3053,6 +3171,8 @@ class Api(models_page.ModelsApi):
                 pass
         if not text and not imgs:
             return False
+        S["pics"] = list(imgs)  # what he attached, without the screen shot
+        S["lastpics"] = list(imgs) or S.get("lastpics")
         shot = grab_screen() if S.get("screen") else None  # screen sharing ON: she sees it with every message
         model = model or loaded_model() or CFG.get("model") or (self.models() or [""])[0]
         if not model:
@@ -3357,6 +3477,7 @@ function emoKey(e){const b=$('#emo');if(!b||b.style.display!=='block')return fal
  if(e.key==='Escape'){emoHide();return true}return false}
 document.addEventListener('focusout',e=>{if(e.target&&e.target.id==='in')setTimeout(emoHide,150)});
 const askEls={};
+window.onPic=u=>{const d=document.createElement('div');d.className='msg bot';const i=document.createElement('img');i.src=u;i.style.cssText='max-width:100%;border-radius:10px';i.onload=()=>scroll();d.appendChild(i);$('#log').appendChild(d);if(typeof openPanel==='function')openPanel()};
 const escA=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 window.onAsk=(id,title,detail,trust,always)=>{const d=document.createElement('div');d.className='msg bot';
  d.innerHTML='<b>'+escA(title)+'</b><div style="margin:6px 0;font-size:12px;opacity:.8;white-space:pre-wrap;max-height:150px;overflow:auto">'+escA(detail)+'</div><div class="ar" style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn pri" data-m="once">Allow</button>'+(trust?'<button class="btn" data-m="trust">Allow 5 min</button>':'')+(always?'<button class="btn" data-m="always">Always allow</button>':'')+'<button class="btn" data-m="deny">Deny</button></div>';

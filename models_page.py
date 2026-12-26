@@ -95,7 +95,7 @@ OTHER = [
    ("LTX-2.5",30,"32","Downloadable, sound, up to 4K; some report 12 GB works"),
    ("HunyuanVideo 1.5",20,"14","Good quality on one consumer GPU"),
    ("Wan 2.2",30,"24","Reliable, free licence; compressed versions need less"),
-   ("Kandinsky 6.0 Video",20,"16","Video with sound"),("CogVideoX 1.5",20,"24","Older, animates pictures"),
+   ("Wan 2.2 5B",18,"8","Smaller Wan, built into ComfyUI as a template"),("Kandinsky 6.0 Video",20,"16","Video with sound"),("CogVideoX 1.5",20,"24","Older, animates pictures"),
    ("Mochi 1",20,"24","Older, smooth motion"),("FramePack F1",30,"6","Long clips on weak GPUs")]),
  ("Online only", [("ChatGPT",0,"-","Runs on OpenAI's servers"),("Claude",0,"-","Runs on Anthropic's servers"),("Gemini",0,"-","Runs on Google's servers")]),
 ]
@@ -202,6 +202,7 @@ EXTRA = {
  "LTX-2.5": ("Video with sound", "Officially too big; compressed it may run, with lower quality"),
  "HunyuanVideo 1.5": ("Short clips from text or a picture", "Smooth 24 fps; needs offloading, minutes per clip"),
  "Wan 2.2": ("Short clips from text or a picture", "Use the 5B version or a compressed 14B; good motion, minutes per clip; 14B is 16 fps, so less smooth"),
+ "Wan 2.2 5B": ("Short clips from text or a picture", "Fits your GPU with offloading; minutes per clip, and 16 GB RAM is tight"),
  "Kandinsky 6.0 Video": ("Video with sound", "Over your VRAM; likely very slow or out of memory"),
  "CogVideoX 1.5": ("Animates a picture", "Very slow here; 16 fps can look choppy"),
  "Mochi 1": ("Short clips from text", "Very slow here, low resolution but smooth motion"),
