@@ -3310,7 +3310,8 @@ class Api(models_page.ModelsApi):
         return True
 
     def mini_open(self, opened):
-        if M is None:
+        # resizing or moving a window also shows it, so a hidden face must not be touched
+        if M is None or not CFG.get("show_face", True):
             return
         try:
             w, h = MINI_OPEN if opened else MINI_SHUT
