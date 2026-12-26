@@ -3,6 +3,7 @@ import ctypes, json, os, re, subprocess, sys, threading, time
 import urllib.error, urllib.request, webbrowser
 from datetime import datetime, timedelta
 import base64, io, shutil, atexit, difflib
+import models_page
 import random
 import uuid
 import queue, wave
@@ -2718,7 +2719,10 @@ def _pop_notices():
     return n
 
 
-class Api:
+models_page.setup(DATA)
+
+
+class Api(models_page.ModelsApi):
     def boot(self):
         return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG, "icon": ICON_URL, "flags": self.flags(),
                 "notices": _pop_notices()}
@@ -3460,6 +3464,8 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
   <button class="btn" id="mdel">Delete</button><span id="memname" class="mute"></span></div>
   <textarea id="memtxt" class="ed"></textarea></div></div></section>
  <section class="view" id="v-mon"><h2>Monitor</h2><div id="stats"></div></section>
+ <section class="view" id="v-models"><h2>Models</h2><p class="mute" id="mpinfo"></p>
+  <p><button class="btn" onclick="A().mp_open('')">Open models folder</button></p><div id="mplist"></div></section>
  <section class="view" id="v-cus"><h2>Customize</h2>
   <div class="panel"><h3>Theme</h3><div class="chips" id="themes"></div>
    <div class="row"><span>Accent</span><input type="color" id="ca"></div>
@@ -3498,6 +3504,7 @@ const NAV=[['rp','C.AI','<path d="M12 3l2.4 5 5.6.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.
 ['pers','Persona','<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8"/>'],
 ['mem','Memory','<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'],
 ['mon','Monitor','<path d="M3 12h4l3-8 4 16 3-8h4"/>'],
+['models','Models','<path d="M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/>'],
 ['cus','Customize','<path d="M4 6h8M18 6h2M4 12h2M12 12h8M4 18h10M20 18h0"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'],
 ['set','Settings','<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>']];
 const FIELDS=[['keep_alive_min','Unload after idle (minutes, -1 = never)'],['num_ctx','Context length'],['temperature','Temperature'],['history_msgs','Messages sent as history'],['talk_every_min','She talks on her own every (minutes, 0 = never)'],['screen_every_s','Screen look interval (seconds)'],['unload_apps','Unload her when these programs run (names, comma separated)'],['unload_fullscreen','Unload for fullscreen games (1 = on, 0 = off)'],['approve_input','Ask before she controls mouse and keyboard (1 = ask, 0 = never ask)'],['approve_close','Ask before she closes a program (1 = ask, 0 = never ask)'],['approve_python','Ask before she runs Python scripts (1 = ask, 0 = never ask)'],['approve_screen','Ask before she looks at your screen (1 = ask, 0 = never ask)'],['play_max_steps','Max steps when she plays (one screenshot each)'],['discord_token','Discord bot token (to read Discord channels)'],['repo','GitHub repo for updates']];
@@ -3515,7 +3522,7 @@ function ask(title,body,o={}){return new Promise(res=>{const m=modal(`<h3>${titl
 
 function show(v){document.querySelectorAll('.view').forEach(e=>e.classList.toggle('active',e.id==='v-'+v));
  document.querySelectorAll('.nav').forEach(e=>e.classList.toggle('active',e.dataset.v===v));
- A().rp_active(v==='rp');if(v==='rp')rpOpen();if(v==='pers')loadPers();if(v==='mem')refreshMem();if(v==='mon')poll()}
+ A().rp_active(v==='rp');if(v==='rp')rpOpen();if(v==='pers')loadPers();if(v==='mem')refreshMem();if(v==='mon')poll();if(v==='models')mpLoad()}
 
 /* chat */
 const scroll=()=>{const l=$('#log');l.scrollTop=l.scrollHeight};
@@ -3983,7 +3990,7 @@ if __name__ == "__main__":
         sw, sh = ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1)
     except Exception:
         sw, sh = 1920, 1080
-    W = webview.create_window(APP_NAME, html=HTML, js_api=Api(), width=1120, height=740,
+    W = webview.create_window(APP_NAME, html=HTML.replace("</body>", models_page.SNIPPET + "</body>") if "</body>" in HTML else HTML + models_page.SNIPPET, js_api=Api(), width=1120, height=740,
                               min_size=(860, 560), background_color="#0b0b14",
                               frameless=True, easy_drag=False)
     W.events.closing += _on_main_closing
