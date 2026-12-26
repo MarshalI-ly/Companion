@@ -118,6 +118,105 @@ TOP = {
 CATS.append(("Translation", [("translategemma:12b","TranslateGemma 12B",8.1,"Made only for translating"),
    ("translategemma:4b","TranslateGemma 4B",3.3,"Lighter translator")]))
 
+# What each model can do.  Ollama models by tag.
+CAN = dict(r.split("=", 1) for r in """qwen3.8:27b=Chat, hard questions, reading pictures
+gemma4:31b=Stories, essays, chat, describing images
+gemma4:12b=Drafting and fixing text, emails, chat
+llama3.3:70b=Long general chat and writing
+qwen3:8b=Everyday chat, summaries, simple code
+qwen3.5:9b=Chat, summaries, simple code, a good daily model
+qwen3:14b=Better reasoning and longer answers than 8B models
+gemma3:12b=Warm chat and writing, describes pictures
+mistral-nemo:12b=Long chats, roleplay, staying on a story
+llama3.1:8b=General chat and summaries
+glm4:9b=Chat and calling tools
+hermes3:8b=Roleplay and keeping a personality
+dolphin3:8b=Open chat with fewer refusals
+openchat:7b=Simple casual chat
+cogito:8b=Chat, optionally thinking step by step
+aya-expanse:8b=Chat and translation in many languages
+falcon3:10b=General chat and summaries
+solar:10.7b=Following instructions, rewriting
+olmo2:13b=General chat
+mistral:7b=Quick simple answers
+qwen3-coder:30b=Writing, fixing and explaining whole programs
+devstral-small-2:24b=Editing several files as a coding agent
+muse-glimmer:30b=Multi-step tasks with tools
+qwen2.5-coder:14b=Writing and fixing functions and small scripts
+qwen2.5-coder:7b=Short code help
+codegemma:7b=Finishing code you started
+starcoder2:7b=Autocomplete, weak at chatting
+gpt-oss:120b=Very hard reasoning
+deepseek-r1:32b=Long step-by-step problem solving
+gpt-oss:20b=Reasoning and using tools
+deepseek-r1:14b=Math and logic, shows its thinking
+phi4:14b=Math and logic
+deepseek-r1:8b=Lighter math and logic
+granite3.3:8b=Reasoning, answering from documents
+mistral-small3.2:24b=Reading pictures and using tools
+qwen2.5vl:7b=Reading screenshots and text in pictures
+medgemma1.5:4b=Explaining medical images and documents, not a doctor
+minicpm-v:8b=Describing and reading pictures
+llava:13b=Describing pictures, weak at small text
+moondream=Short picture descriptions
+gemma4:e2b=Chat, images and audio
+qwen3:4b=Simple questions and summaries
+gemma3:4b=Simple chat, describes pictures
+phi4-mini=Small logic and math questions
+llama3.2:3b=Very simple chat
+command-r7b=Answering from documents you give it
+smollm2:1.7b=Very basic answers, often wrong
+granite4:3b=Short simple tasks
+qwen3-embedding:0.6b=Lets apps search your notes by meaning, does not chat
+nomic-embed-text=Text search by meaning, does not chat
+bge-m3=Text search across languages, does not chat
+translategemma:12b=Translating between languages
+translategemma:4b=Quicker, simpler translation""".split("\n"))
+
+# Models with their own app: (what it can do, expected performance on a 12 GB GPU + 16 GB RAM).
+EXTRA = {
+ "UI-TARS Desktop": ("Clicks and types on your screen from a written task", "Should run; several seconds per step and can misclick"),
+ "Browser Use": ("Fills forms and clicks through websites", "Light itself; speed and accuracy depend on the model you pick"),
+ "Agent S3": ("Framework for agents that use apps", "Light itself; results depend on the model behind it"),
+ "Hunyuan3D 2.1": ("Picture to textured 3D model", "Shapes work on 12 GB; textures need much more VRAM and may fail"),
+ "TRELLIS": ("Picture to 3D model", "Wants 16 GB VRAM, so it may run out on yours"),
+ "TripoSR": ("Picture to rough 3D mesh", "Seconds per model; lumpy, with a weak back side"),
+ "Chatterbox": ("Speaks text with emotion, copies a voice", "Works well; a short wait per sentence"),
+ "F5-TTS": ("Copies a voice from a short clip", "Works well; a short wait per sentence"),
+ "Kokoro": ("Reads text aloud in preset voices", "Very fast, even on CPU"),
+ "Whisper large-v3": ("Turns speech into text", "Accurate and faster than real time on the GPU"),
+ "Whisper large-v3-turbo": ("Turns speech into text", "Very fast, nearly as accurate"),
+ "Parakeet": ("Turns speech into text", "Extremely fast; fewer languages"),
+ "ACE-Step": ("Full songs from a style and lyrics", "Runs well; vocals can sound artificial"),
+ "Stable Audio Open": ("Sound effects and short loops, up to about 47 s", "Runs well; no proper singing"),
+ "MusicGen": ("Short instrumentals", "Runs; simple and repetitive"),
+ "Qwen-Image-Edit": ("Changes a picture from a typed request", "Needs a compressed version; slow, minutes possible"),
+ "SUPIR": ("Restores and enlarges blurry photos", "Slow, and 16 GB RAM is tight"),
+ "Real-ESRGAN": ("Enlarges pictures", "Seconds per picture"),
+ "BiRefNet": ("Cuts out backgrounds", "Seconds per picture, clean edges"),
+ "Ming-Image-0.2": ("Makes design-style pictures", "Tight fit; expect a slow first load"),
+ "Qwen-Image-2.1": ("Pictures with readable text", "Needs a compressed version; slow"),
+ "FLUX.2": ("Detailed, consistent high-resolution pictures", "Needs a compressed version; slow on 16 GB RAM"),
+ "Stable Diffusion XL": ("Pictures in any style with add-ons", "Runs well, seconds to under a minute each"),
+ "MiniMax H3": ("Text or picture to video", "Not practical on your PC"),
+ "LTX-2.5": ("Video with sound", "Officially too big; compressed it may run, with lower quality"),
+ "HunyuanVideo 1.5": ("Short clips from text or a picture", "Smooth 24 fps; needs offloading, minutes per clip"),
+ "Wan 2.2": ("Short clips from text or a picture", "Use the 5B version or a compressed 14B; good motion, minutes per clip; 14B is 16 fps, so less smooth"),
+ "Kandinsky 6.0 Video": ("Video with sound", "Over your VRAM; likely very slow or out of memory"),
+ "CogVideoX 1.5": ("Animates a picture", "Very slow here; 16 fps can look choppy"),
+ "Mochi 1": ("Short clips from text", "Very slow here, low resolution but smooth motion"),
+ "FramePack F1": ("Turns one picture into a long video", "Smooth 30 fps, not choppy, but slow (likely minutes per second of video, and 16 GB RAM holds it back). Hands can warp and busy motion can blur"),
+}
+
+def _perf(gb, need, vram, ram):
+    if vram is None:
+        return "Unknown, no GPU detected"
+    if need <= vram:
+        return "Fits your GPU: " + ("very fast" if gb < 4 else "fast" if gb < 7.7 else "good speed, little room to spare")
+    if need <= vram + ram * 0.5:
+        return "Spills into RAM: noticeably slow replies"
+    return "Will not run properly on your PC"
+
 def setup(data):
     global STORE
     STORE = os.path.join(data, "models")
@@ -166,7 +265,13 @@ class ModelsApi:
         except Exception:
             have, up = {}, False
         vram, ram = _vram(), round(psutil.virtual_memory().total / 2**30, 1)
-        cats = []
+        cats, online = [], {}
+        def web(name, best, kind):
+            m = online.setdefault(name, {"best": [], "kinds": []})
+            if best not in m["best"]:
+                m["best"].append(best)
+            if kind not in m["kinds"]:
+                m["kinds"].append(kind)
         for title, rows in CATS:
             items = []
             for tag, name, gb, best in rows:
@@ -176,18 +281,41 @@ class ModelsApi:
                 elif need <= vram + ram * 0.5: fit = "Too much VRAM - will run slow"
                 else: fit = "Too big for your PC"
                 real = next((h for h in have if h in (tag, tag + ":latest") or h.startswith(tag + "-")), None)
-                items.append({"tag": real or tag, "name": name, "gb": gb, "vram": need, "best": best, "fit": fit,
+                items.append({"can": CAN.get(tag, best), "perf": _perf(gb, need, vram, ram), "tag": real or tag, "name": name, "gb": gb, "vram": need, "best": best, "fit": fit,
                               "installed": bool(real)})
-            top = [{"tag": "", "name": n, "gb": 0, "vram": "-", "best": b, "installed": False, "fit": f} for n, b, f in TOP.get(title, [])]
+            top = []
+            for n, b, f in TOP.get(title, []):
+                if f == _CLOUD:
+                    web(n, b, title)
+                else:
+                    top.append({"tag": "", "name": n, "gb": 0, "vram": "-", "best": b, "installed": False, "fit": f,
+                                "can": b, "perf": "Too big for your PC"})
             cats.append({"title": title, "items": top + items})
-        mine = [{"tag": n, "name": n, "gb": round(z / 1e9, 1), "vram": round(z / 1e9 * 1.15 + 1), "best": "Already on your PC",
-                 "installed": True, "fit": ""} for n, z in sorted(have.items())]
+        mine = []
+        for n, z in sorted(have.items()):
+            gb = round(z / 1e9, 1)
+            need, key = round(z / 1e9 * 1.15 + 1), n.removesuffix(":latest")
+            mine.append({"tag": n, "name": n, "gb": gb, "vram": need, "best": "Already on your PC", "installed": True, "fit": "",
+                         "can": CAN.get(key, "No description for this one"), "perf": _perf(gb, need, vram, ram)})
         if mine:
             cats.insert(0, {"title": "On your PC", "items": mine})
         for title, rows in OTHER:
-            cats.append({"title": title, "items": [{"tag": "", "name": n, "gb": gb, "vram": v, "best": b, "installed": False,
-                         "fit": "Online only" if not gb else
-                         "Needs more VRAM than you have" if vram and int(str(v).split("-")[0].rstrip("+")) > vram + 0.5 else ""} for n, gb, v, b in rows]})
+            items = []
+            for n, gb, v, b in rows:
+                if not gb:
+                    web(n, b, "" if title == _CLOUD else title)
+                    continue
+                over = vram and int(str(v).split("-")[0].rstrip("+")) > vram + 0.5
+                can, perf = EXTRA.get(n, (b, "No estimate for this one"))
+                items.append({"tag": "", "name": n, "gb": gb, "vram": v, "best": b, "installed": False,
+                              "fit": "Needs more VRAM than you have" if over else "", "can": can, "perf": perf})
+            if items:
+                cats.append({"title": title, "items": items})
+        if online:
+            cats.append({"title": _CLOUD, "items": [{"tag": "", "name": n, "gb": 0, "vram": "-", "installed": False, "fit": "",
+                "kind": ", ".join(k for k in m["kinds"] if k), "best": "; ".join(m["best"]),
+                "can": ", ".join(k for k in m["kinds"] if k) or "General chat and everyday tasks",
+                "perf": "Runs on their servers, so your PC does not slow it down. Needs internet"} for n, m in online.items()]})
         disk = STORE if os.path.isdir(STORE) else os.path.dirname(STORE)
         return {"cats": cats, "files": _ggufs(), "vram": vram, "ram": ram, "up": up, "folder": STORE, "organized": _organized(),
                 "free": int(shutil.disk_usage(disk if os.path.isdir(disk) else os.path.expanduser("~")).free / 2**30)}
@@ -274,7 +402,7 @@ async function mpLoad(){if(!MP)$('#mplist').innerHTML='<p class="mute">Checking 
  $('#mplist').innerHTML=`<div class="panel"><div class="mrw"><input class="in" id="mpq" placeholder="Search models" style="flex:1" oninput="mpFind(this.value)"></div>
  <div class="mrw"><input class="in" id="mpany" placeholder="Install any Ollama model by name" style="flex:1"><button class="btn" onclick="mpAny()">Install</button></div>
  ${MP.organized?'':'<div class="mrw"><span class="sp">Keep all Ollama models in the app folder</span><button class="btn" onclick="mpMoveAll()">Move them</button></div>'}</div>`+
- (MP.files.length?`<div class="panel"><h3>Model files found on your PC</h3>${MP.files.map((f,n)=>`<div class="mrw"><span style="word-break:break-all">${esc(f.split(/[\\/]/).pop())}</span><span class="sp"></span><button class="btn" onclick="mpFile(${n},false)">Move to folder</button><button class="btn" onclick="mpFile(${n},true)">Add to app</button></div>`).join('')}</div>`:'')+MP.cats.map((c,i)=>`<div class="panel"><h3>${esc(c.title)}</h3>${c.items.map((m,k)=>`<div class="mrw"><span>${k+1}.</span><b>${esc(m.name)}</b>
+ (MP.files.length?`<div class="panel"><h3>Model files found on your PC</h3>${MP.files.map((f,n)=>`<div class="mrw"><span style="word-break:break-all">${esc(f.split(/[\\/]/).pop())}</span><span class="sp"></span><button class="btn" onclick="mpFile(${n},false)">Move to folder</button><button class="btn" onclick="mpFile(${n},true)">Add to app</button></div>`).join('')}</div>`:'')+MP.cats.map((c,i)=>`<div class="panel"><h3>${esc(c.title)}</h3>${c.items.map((m,k)=>`<div class="mrw"><span>${k+1}.</span><b>${esc(m.name)}</b> <span class="mute">${esc(m.kind||'')}</span>
  ${m.installed?'<span class="mok">Installed</span>':''}<span class="mwarn">${esc(m.fit)}</span><span class="sp"></span><button class="btn" onclick="mpView(${i},${k})">View</button></div>`).join('')}</div>`).join('')}
 function mpFind(q){q=q.toLowerCase();document.querySelectorAll('#mplist .panel').forEach((p,n)=>{if(!n)return;let any=false;
  p.querySelectorAll('.mrw').forEach(r=>{const hit=r.textContent.toLowerCase().includes(q);r.style.display=hit?'':'none';any=any||hit});p.style.display=any?'':'none'})}
@@ -284,7 +412,7 @@ async function mpFile(n,add){const f=MP.files[n];if(!await ask(add?'Add to the a
 async function mpAny(){const t=$('#mpany').value.trim().replace(/^ollama (run|pull) /,'');if(!t)return;await A().mp_install(t);toast('Downloading '+t);mpAnyWatch(t)}
 async function mpAnyWatch(t){const j=await A().mp_job(t);if(!j)return;if(!j.done){$('#mpinfo').textContent=t+': '+j.pct+'%';return setTimeout(()=>mpAnyWatch(t),1000)}toast(j.error||t+' installed');mpLoad()}
 async function mpView(i,k){const m=MP.cats[i].items[k],web=!m.tag;
- modal(`<h3>${esc(m.name)}</h3><p><b>Best at:</b> ${esc(m.best)}<br><b>Storage:</b> ${m.gb?'about '+m.gb+' GB':'nothing you can install here'}<br><b>VRAM expected:</b> ${m.gb?'about '+m.vram+' GB':'none'}<br>
+ modal(`<h3>${esc(m.name)}</h3><p><b>Best at:</b> ${esc(m.best)}<br><b>What it can do:</b> ${esc(m.can)}<br><b>On your PC (estimate):</b> ${esc(m.perf)}<br><b>Storage:</b> ${m.gb?'about '+m.gb+' GB':'nothing you can install here'}<br><b>VRAM expected:</b> ${m.gb?'about '+m.vram+' GB':'none'}<br>
  <span class="mwarn">${esc(m.fit)}</span>${web&&m.gb?'<br>Needs its own app or engine to run, so it cannot be installed from here yet.':''}</p><p class="mute" id="mpst"></p>
  <div class="mrow"><button class="btn" id="mpx">Close</button>${web?(m.gb?'<button class="btn pri" id="mpw">Open download page</button>':''):m.installed?'<button class="btn" id="mpu">Uninstall</button>':'<button class="btn pri" id="mpi">Install</button>'}</div>`);
  const off=()=>$('#modal').classList.remove('on');$('#mpx').onclick=off;
