@@ -241,23 +241,61 @@ def _vram():
         return None
 
 def _pull(tag):
-    j = JOBS[tag]
-    try:
-        parts = {}
-        with _req("/api/pull", {"model": tag}, timeout=600) as r:
-            for line in r:
-                m = json.loads(line)
-                if m.get("error"):
-                    raise RuntimeError(m["error"])
-                if m.get("total"):
-                    parts[m.get("digest")] = (m.get("completed", 0), m["total"])
-                    j["pct"] = int(100 * sum(a for a, _ in parts.values()) / sum(b for _, b in parts.values()))
-        j["done"] = True
-    except Exception as e:
-        j.update(done=True, error=str(e))
+    j, err = JOBS[tag], ""
+    for _ in range(3):  # Ollama resumes a partial download
+        try:
+            parts, ok = {}, False
+            with _req("/api/pull", {"model": tag}, timeout=600) as r:
+                for line in r:
+                    m = json.loads(line)
+                    if m.get("error"):
+                        raise RuntimeError(m["error"])
+                    ok = ok or m.get("status") == "success"
+                    if m.get("total"):
+                        parts[m.get("digest")] = (m.get("completed", 0), m["total"])
+                        j["pct"] = int(100 * sum(a for a, _ in parts.values()) / sum(b for _, b in parts.values()))
+            if not ok:
+                raise RuntimeError("The download stopped before it finished")
+            with _req("/api/tags", timeout=10) as r:
+                names = [m["name"] for m in json.load(r).get("models", [])]
+            if tag not in names and tag + ":latest" not in names:
+                err = "Downloaded, but Ollama does not list it. Update Ollama, then press Install again"
+                break
+            j["done"] = True
+            return
+        except Exception as e:
+            body = e.read().decode(errors="replace") if hasattr(e, "read") else ""
+            err = body or str(e)
+            time.sleep(3)
+    j.update(done=True, error=err[:300])
+
+def _unlink_store():
+    """Older versions linked Ollama's model folder into the app folder, which can hide every model. Undo that."""
+    src = _source()
+    if not (os.path.isjunction(src) and _organized()):
+        return
+    app = None
+    for p in psutil.process_iter(["name", "exe"]):
+        name = (p.info["name"] or "").lower()
+        if name.startswith("ollama"):
+            if name == "ollama app.exe":
+                app = p.info["exe"]
+            p.kill()
+    time.sleep(2)
+    os.rmdir(src)  # removes only the link, not the files
+    os.makedirs(src)
+    for d in ("blobs", "manifests", "manifests-v2", "metadata"):
+        if os.path.exists(os.path.join(STORE, d)):
+            shutil.move(os.path.join(STORE, d), os.path.join(src, d))
+    subprocess.Popen([app] if app else ["ollama", "serve"], creationflags=NOWIN)
+    time.sleep(4)
 
 class ModelsApi:
     def mp_list(self):
+        try:
+            _unlink_store()
+        except Exception as e:
+            print("Could not restore Ollama's model folder:", e)
         try:
             with _req("/api/tags", timeout=4) as r:
                 have = {m["name"]: m.get("size", 0) for m in json.load(r).get("models", [])}
@@ -317,7 +355,7 @@ class ModelsApi:
                 "can": ", ".join(k for k in m["kinds"] if k) or "General chat and everyday tasks",
                 "perf": "Runs on their servers, so your PC does not slow it down. Needs internet"} for n, m in online.items()]})
         disk = STORE if os.path.isdir(STORE) else os.path.dirname(STORE)
-        return {"cats": cats, "files": _ggufs(), "vram": vram, "ram": ram, "up": up, "folder": STORE, "organized": _organized(),
+        return {"cats": cats, "files": _ggufs(), "vram": vram, "ram": ram, "up": up, "folder": STORE,
                 "free": int(shutil.disk_usage(disk if os.path.isdir(disk) else os.path.expanduser("~")).free / 2**30)}
 
     def mp_install(self, tag):
@@ -365,53 +403,22 @@ class ModelsApi:
         except Exception as e:
             return str(e)
 
-    def mp_organize(self):
-        """Move Ollama's models into the app folder and leave a folder link at the old place."""
-        try:
-            if _organized():
-                return ""
-            src, app = _source(), None
-            for p in psutil.process_iter(["name", "exe"]):
-                if (p.info["name"] or "").lower().startswith("ollama"):
-                    if p.info["name"].lower() == "ollama app.exe":
-                        app = p.info["exe"]
-                    p.kill()
-            time.sleep(2)
-            os.makedirs(STORE, exist_ok=True)
-            if os.path.isdir(src):
-                for root, _, files in os.walk(src):
-                    dst = os.path.join(STORE, os.path.relpath(root, src))
-                    os.makedirs(dst, exist_ok=True)
-                    for f in files:
-                        shutil.move(os.path.join(root, f), os.path.join(dst, f))
-                for root, _, _ in os.walk(src, topdown=False):
-                    os.rmdir(root)
-            os.makedirs(os.path.dirname(src), exist_ok=True)
-            subprocess.run(["cmd", "/c", "mklink", "/J", src, STORE], check=True, capture_output=True, creationflags=NOWIN)
-            subprocess.Popen([app] if app else ["ollama", "serve"], creationflags=NOWIN)
-            time.sleep(4)
-            return ""
-        except Exception as e:
-            return str(e)
-
 SNIPPET = r"""<style>.mrw{display:flex;gap:10px;align-items:center;padding:7px 0}.mrw b{font-weight:600}.mrw .sp{flex:1}
 .mwarn{color:#fbbf24;font-size:12px}.mok{color:#34d399;font-size:12px}</style><script>
-let MP=null;
+let MP=null,MPV='';
 async function mpLoad(){if(!MP)$('#mplist').innerHTML='<p class="mute">Checking your PC…</p>';MP=await A().mp_list();
  $('#mpinfo').textContent=`Your PC: ${MP.vram?MP.vram+' GB VRAM':'GPU unknown'}, ${MP.ram} GB RAM, ${MP.free} GB free`+(MP.up?'':' — Ollama is not running');
  $('#mplist').innerHTML=`<div class="panel"><div class="mrw"><input class="in" id="mpq" placeholder="Search models" style="flex:1" oninput="mpFind(this.value)"></div>
- <div class="mrw"><input class="in" id="mpany" placeholder="Install any Ollama model by name" style="flex:1"><button class="btn" onclick="mpAny()">Install</button></div>
- ${MP.organized?'':'<div class="mrw"><span class="sp">Keep all Ollama models in the app folder</span><button class="btn" onclick="mpMoveAll()">Move them</button></div>'}</div>`+
+ <div class="mrw"><input class="in" id="mpany" placeholder="Install any Ollama model by name" style="flex:1"><button class="btn" onclick="mpAny()">Install</button></div></div>`+
  (MP.files.length?`<div class="panel"><h3>Model files found on your PC</h3>${MP.files.map((f,n)=>`<div class="mrw"><span style="word-break:break-all">${esc(f.split(/[\\/]/).pop())}</span><span class="sp"></span><button class="btn" onclick="mpFile(${n},false)">Move to folder</button><button class="btn" onclick="mpFile(${n},true)">Add to app</button></div>`).join('')}</div>`:'')+MP.cats.map((c,i)=>`<div class="panel"><h3>${esc(c.title)}</h3>${c.items.map((m,k)=>`<div class="mrw"><span>${k+1}.</span><b>${esc(m.name)}</b> <span class="mute">${esc(m.kind||'')}</span>
  ${m.installed?'<span class="mok">Installed</span>':''}<span class="mwarn">${esc(m.fit)}</span><span class="sp"></span><button class="btn" onclick="mpView(${i},${k})">View</button></div>`).join('')}</div>`).join('')}
 function mpFind(q){q=q.toLowerCase();document.querySelectorAll('#mplist .panel').forEach((p,n)=>{if(!n)return;let any=false;
  p.querySelectorAll('.mrw').forEach(r=>{const hit=r.textContent.toLowerCase().includes(q);r.style.display=hit?'':'none';any=any||hit});p.style.display=any?'':'none'})}
-async function mpMoveAll(){if(!await ask('Move models?','Ollama restarts and your models move to '+esc(MP.folder)))return;const e=await A().mp_organize();toast(e||'Moved');mpLoad()}
 async function mpFile(n,add){const f=MP.files[n];if(!await ask(add?'Add to the app?':'Move this file?',add?'Ollama makes its own copy, so it uses that space again.':'Other apps such as LM Studio will no longer find it.'))return;
  toast('Working…');const e=await A().mp_file(f,add);toast(e||'Done');mpLoad()}
 async function mpAny(){const t=$('#mpany').value.trim().replace(/^ollama (run|pull) /,'');if(!t)return;await A().mp_install(t);toast('Downloading '+t);mpAnyWatch(t)}
 async function mpAnyWatch(t){const j=await A().mp_job(t);if(!j)return;if(!j.done){$('#mpinfo').textContent=t+': '+j.pct+'%';return setTimeout(()=>mpAnyWatch(t),1000)}toast(j.error||t+' installed');mpLoad()}
-async function mpView(i,k){const m=MP.cats[i].items[k],web=!m.tag;
+async function mpView(i,k){const m=MP.cats[i].items[k],web=!m.tag;MPV=m.tag;
  modal(`<h3>${esc(m.name)}</h3><p><b>Best at:</b> ${esc(m.best)}<br><b>What it can do:</b> ${esc(m.can)}<br><b>On your PC (estimate):</b> ${esc(m.perf)}<br><b>Storage:</b> ${m.gb?'about '+m.gb+' GB':'nothing you can install here'}<br><b>VRAM expected:</b> ${m.gb?'about '+m.vram+' GB':'none'}<br>
  <span class="mwarn">${esc(m.fit)}</span>${web&&m.gb?'<br>Needs its own app or engine to run, so it cannot be installed from here yet.':''}</p><p class="mute" id="mpst"></p>
  <div class="mrow"><button class="btn" id="mpx">Close</button>${web?(m.gb?'<button class="btn pri" id="mpw">Open download page</button>':''):m.installed?'<button class="btn" id="mpu">Uninstall</button>':'<button class="btn pri" id="mpi">Install</button>'}</div>`);
@@ -419,10 +426,10 @@ async function mpView(i,k){const m=MP.cats[i].items[k],web=!m.tag;
  if($('#mpw'))$('#mpw').onclick=()=>A().mp_open(m.name);
  if($('#mpu'))$('#mpu').onclick=async()=>{if(!await ask('Uninstall '+esc(m.name)+'?','This deletes it from your drive.'))return;const e=await A().mp_uninstall(m.tag);off();toast(e||'Uninstalled');mpLoad()};
  if($('#mpi'))$('#mpi').onclick=async()=>{if(m.gb>MP.free)return toast('Not enough free space');
-  if(!MP.organized&&await ask('Keep models in one folder?','Ollama restarts and your models move to '+esc(MP.folder))){const e=await A().mp_organize();if(e)return toast(e);MP.organized=true}
   await A().mp_install(m.tag);mpView(i,k);mpWatch(m)};
- if(!web&&!m.installed){const j=await A().mp_job(m.tag);if(j&&!j.done){$('#mpi').disabled=true;$('#mpst').textContent='Downloading… '+j.pct+'%'}}}
+ if(!web&&!m.installed){const j=await A().mp_job(m.tag);if(j&&!j.done){$('#mpi').disabled=true;$('#mpst').textContent='Downloading… '+j.pct+'%'}else if(j&&j.error&&MPV===m.tag)$('#mpst').textContent='Install failed: '+j.error}}
 async function mpWatch(m){const j=await A().mp_job(m.tag);if(!j)return;const s=$('#mpst');
- if(!j.done){if(s&&$('#mpi')){s.textContent=m.name+': '+j.pct+'%';$('#mpi').disabled=true}return setTimeout(()=>mpWatch(m),1000)}
- $('#modal').classList.remove('on');toast(j.error||m.name+' installed');mpLoad()}
+ if(!j.done){if(s&&$('#mpi')&&MPV===m.tag){s.textContent=m.name+': '+j.pct+'%';$('#mpi').disabled=true}return setTimeout(()=>mpWatch(m),1000)}
+ if(j.error){if(s&&MPV===m.tag){s.textContent='Install failed: '+j.error;$('#mpi').disabled=false}else toast(m.name+' failed to install');return}
+ if(s&&MPV===m.tag)$('#modal').classList.remove('on');toast(j.error||m.name+' installed');mpLoad()}
 </script>"""
