@@ -808,21 +808,23 @@ TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs i
              "get a fresh screenshot, so chain several actions in one reply. Only use tools when they help or he asks. Windows tips: to close or end an app use [[CLOSE: name]] (it force-closes and tells you if it worked; [[PROCS]] lists exact names), never Task Manager, and only say it is closed if the result says so; first check what is already open (the open windows are listed for you, or use [[WINDOWS]]) and switch to it with [[FOCUS: name]], e.g. [[FOCUS: discord]]; only launch an app that is not open, with [[KEY: win]], [[TYPE: its name]], [[KEY: enter]]. Be careful: never close, delete, send or buy anything unless that is exactly the goal; if unsure, ask him. Use keyboard shortcuts when you know them (Discord: ctrl+k opens the quick switcher, type a name, then enter). Before you TYPE or press enter, check the focused window is the right app and click the right text box first; never type into the wrong window.\n")
 
 
-PICTURE_DOC = ("[[PICTURE: detailed prompt]] makes a picture on his PC (he is asked first, takes a few minutes). It uses the images "
+PICTURE_DOC = ("\nYou CAN make pictures. [[PICTURE: detailed prompt]] makes one on his PC with a separate image model (he is asked "
+               "first, takes a few minutes). It needs NO attached image: for 'draw me X' just write the tag right away. Never draw "
+               "with a Python script instead, and don't switch models for it. If images are "
                "attached to his latest message: call them image 1 and image 2 in the prompt, image 1 sets the size and is the "
                "one being edited. To copy a pose or art style, image 1 should be the picture with that pose and style, and the "
                "prompt replaces its character with the one from image 2; if he attached them the other way round, ask him to "
                "swap the order. Add | reuse after the prompt to use the images from his earlier request again. No video.\n")
 
 
-def tool_picture(arg):
+def tool_picture(arg, ask=True):
     if S.get("auto"):
         return "Only when he asks."
     prompt, _, flag = (p.strip() for p in arg.rpartition("|")) if arg.lower().endswith("reuse") else (arg.strip(), "", "")
     refs = (S.get("lastpics") if flag else S.get("pics")) or []
     if not prompt:
         return "Write what the picture should show."
-    if not ask_action("She wants to make a picture", "%s\nUsing %d of your images. Her chat model unloads while it works."
+    if ask and not ask_action("She wants to make a picture", "%s\nUsing %d of your images. Her chat model unloads while it works."
                       % (prompt[:600], min(len(refs), 2))):
         return "He said no."
     try:
@@ -2306,7 +2308,7 @@ def models_doc(current):
     return ("\n# Other models on his PC\nYou are running on %s. These are also installed:\n%s\nIf one of them is clearly much "
             "better for what he just asked (a real coding job, reading a picture or screenshot closely), write only "
             "[[SWITCH: model name | short reason]] and nothing else. He is asked first. Don't switch for normal chat. "
-            "None of these can make pictures, video or 3D models, so never claim a switch would.\n" % (current, rows))
+            "Pictures are made with [[PICTURE: ...]], never by switching. None of these make video or 3D models.\n" % (current, rows))
 
 
 def switch_model(current, arg):
@@ -2870,6 +2872,72 @@ def _pop_notices():
 models_page.setup(DATA)
 
 
+# ---- commands he types himself: they run the tool directly, without asking the model
+CMDS = (
+    ("Pictures and models", (("pic", "<prompt>", "make a picture (attach images to edit them)"),
+                             ("switch", "<model>", "change the chat model"), ("models", "", "list installed models"))),
+    ("Web and info", (("search", "<words>", "web search"), ("web", "<url>", "read a web page"), ("weather", "<place>", "forecast"),
+                      ("time", "", "date and time"), ("sysinfo", "", "CPU, RAM, GPU"), ("twitch", "<channel>", "read live chat"),
+                      ("discord", "<channel id>", "last messages"))),
+    ("Apps and files", (("open", "<app, folder or url>", "open it"), ("close", "<app>", "close an app"), ("procs", "", "running apps"),
+                        ("windows", "", "open windows"), ("focus", "<window>", "bring a window to the front"),
+                        ("ls", "<folder or drives>", "list a folder"), ("read", "<file>", "read a text file"),
+                        ("media", "<playpause|next|prev|volup|voldown|mute>", "media keys"))),
+    ("Memory and reminders", (("save", "<fact>", "save to her memory"), ("remind", "<10 | text>  or  list", "set a reminder"),
+                              ("clipget", "", "show the clipboard"), ("clipset", "<text>", "copy text"))),
+    ("Code", (("py", "<code>", "run Python (asks first)"), ("run", "<file.py>", "run a file from her sandbox (asks first)"))),
+    ("PC control (starts after 3 s; clicking needs Screen on)", (
+        ("type", "<text>", "type it"), ("key", "<ctrl+c>", "press keys"), ("hold", "<key, seconds>", "hold a key"),
+        ("click", "<x,y>", "click"), ("dclick", "<x,y>", "double click"), ("rclick", "<x,y>", "right click"),
+        ("move", "<x,y>", "move the mouse"), ("drag", "<x1,y1,x2,y2>", "drag"), ("scroll", "<n>", "negative = down"),
+        ("elements", "", "buttons in the front window"), ("savespot", "<name>", "remember the last click"),
+        ("spot", "<name>", "click a saved spot"), ("spots", "", "list spots"), ("forgetspot", "<name>", "delete a spot"),
+        ("play", "<goal>", "she takes over and does it (asks first)"))),
+    ("Control", (("screen", "", "screen sharing on or off"), ("stop", "", "stop her"), ("sleep", "", "unload the model"),
+                 ("cmds", "", "this list"))),
+)
+CMD_RE = re.compile(r"/([a-z]+)(?:\s+(.*))?", re.I | re.S)
+DELAYED = {"TYPE", "KEY", "HOLD", "CLICK", "DCLICK", "RCLICK", "MOVE", "DRAG", "SCROLL"}
+
+
+def cmds_text():
+    return "\n\n".join(title + "\n" + "\n".join("  /%s %s - %s" % (n, a, d) if a else "  /%s - %s" % (n, d) for n, a, d in rows)
+                       for title, rows in CMDS)
+
+
+def run_cmd(name, arg):
+    need = next((a for _, rows in CMDS for n, a, _d in rows if n == name), None)
+    if need is None:
+        return "No such command. Type /cmds for the list."
+    if need and not arg:
+        return "Usage: /%s %s" % (name, need)
+    if name == "cmds":
+        return cmds_text()
+    if name == "models":
+        return "\n".join(chat_models()) or "No models found. Is Ollama running?"
+    if name == "switch":
+        hit = [m for m in chat_models() if arg.lower() in m.lower()]
+        if len(hit) != 1:
+            return "Which one? " + ", ".join(hit or chat_models())
+        CFG["model"] = hit[0]
+        write(CFG_FILE, json.dumps(CFG, indent=2))
+        js("var m=document.querySelector('#model');if(m)m.value=%s" % json.dumps(hit[0]))
+        return "Now using " + hit[0]
+    if name in ("ls", "read"):
+        return file_tool(name, arg)
+    if name == "save":
+        return "Saved to " + save_memory("core", arg)
+    if name == "screen":
+        Api().set_flag("screen", not S.get("screen"))
+        return "Screen sharing is " + ("ON" if S.get("screen") else "OFF")
+    if name == "py":
+        return tool_py(arg)
+    if name.upper() in DELAYED:
+        js("onSys('Starting in 3 seconds, click the window you want.')")
+        time.sleep(3)
+    return tool_exec(name, arg)
+
+
 class Api(models_page.ModelsApi):
     def boot(self):
         return {"version": APP_VERSION, "frozen": FROZEN, "cfg": CFG, "icon": ICON_URL, "flags": self.flags(),
@@ -3148,6 +3216,22 @@ class Api(models_page.ModelsApi):
         if S.get("playing"):
             js("onSys('She is playing right now. Type stop, press F12 or press Stop PC control to take her back.')")
             return keep()
+        cmd = CMD_RE.fullmatch(t)
+        if cmd and not re.match(r"/pic\s", t, re.I):
+            if S["busy"]:
+                js("onSys('She is busy, send the command again in a sec.')")
+                return keep()
+            S["stop"] = False
+            js("onUser(%s,[])" % json.dumps(t))
+
+            def run():
+                try:
+                    out = run_cmd(cmd.group(1).lower(), (cmd.group(2) or "").strip())
+                except Exception as e:
+                    out = "Command failed: %s" % e
+                js("onSys(%s)" % json.dumps(out[:4000]))
+            threading.Thread(target=run, daemon=True).start()
+            return True
         S["stop"] = False
         if S["busy"] and S.get("auto"):
             S["epoch"] = S.get("epoch", 0) + 1
@@ -3174,6 +3258,21 @@ class Api(models_page.ModelsApi):
         S["pics"] = list(imgs)  # what he attached, without the screen shot
         S["lastpics"] = list(imgs) or S.get("lastpics")
         shot = grab_screen() if S.get("screen") else None  # screen sharing ON: she sees it with every message
+        if re.match(r"/pic\s", text, re.I):  # straight to the picture, her model doesn't get to decide
+            S["busy"], S["last"] = True, time.time()
+            sess_add("user", text)
+            js("onUser(%s,%s)" % (json.dumps(text), json.dumps(thumbs)))
+            js("onBotStart(false)")
+
+            def run():
+                try:
+                    r = tool_picture(text[5:], ask=False)
+                    js("onDone(%s)" % json.dumps({"text": "Here you go." if r.startswith("Done") else r[:300],
+                                                  "saved": [], "tps": None, "mood": ""}))
+                finally:
+                    S["busy"] = False
+            threading.Thread(target=run, daemon=True).start()
+            return True
         model = model or loaded_model() or CFG.get("model") or (self.models() or [""])[0]
         if not model:
             js("onSys('No model found. Is Ollama running?')")
