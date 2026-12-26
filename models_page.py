@@ -65,10 +65,58 @@ for _t, _rows in CATS:
 
 # Not Ollama models: listed with a link only.  name, GB (rough), VRAM, best at
 OTHER = [
- ("Image generation", [("FLUX.2",30,"16-24","Most consistent, high resolution"),("Qwen-Image",20,"16","Realism and text in pictures"),("Stable Diffusion XL",7,"8","Huge add-on library, light")]),
- ("Video generation", [("Wan 2.2",30,"8-24","Best all-round local video"),("LTX-2.3",30,"16-24","Video with sound"),("CogVideoX",20,"12-18","Animating a picture")]),
- ("Online only", [("ChatGPT",0,"-","Runs on OpenAI's servers"),("Claude",0,"-","Runs on Anthropic's servers"),("Gemini",0,"-","Runs on Google's servers"),("Veo",0,"-","Google video, online")]),
+ ("PC agents", [("Claude Opus 5.5",0,"-","Led a Dec 2026 work benchmark"),("GPT-6.2 Sol",0,"-","Cheaper agent, lower score"),
+   ("UI-TARS Desktop",10,"12","Controls your Windows screen on your own PC"),("Browser Use",1,"1","Automates websites, uses a model you pick"),
+   ("Agent S3",1,"1","For building desktop agents")]),
+ ("3D models", [("Meshy",0,"-","Easy text or picture to mesh, online"),("Tripo",0,"-","Fast, clean meshes, online"),
+   ("Hunyuan3D 2.1",25,"10","Downloadable, detailed shapes and textures"),("TRELLIS",15,"16","Downloadable, picture to 3D"),
+   ("TripoSR",2,"6","Very fast rough mesh")]),
+ ("Voice (text to speech)", [("ElevenLabs",0,"-","Very natural, online"),("Chatterbox",4,"6","Downloadable, copies a voice"),
+   ("F5-TTS",2,"6","Voice cloning"),("Kokoro",0.4,"1","Tiny and fast, your app's voice engine")]),
+ ("Speech to text", [("Whisper large-v3",3,"10","Accurate, many languages"),("Whisper large-v3-turbo",1.6,"6","Much faster, nearly as good"),
+   ("Parakeet",2.5,"4","Very fast, mainly English and European languages")]),
+ ("Music & sound", [("Suno",0,"-","Full songs, online"),("Udio",0,"-","Songs, online"),("ACE-Step",8,"8","Downloadable full songs"),
+   ("Stable Audio Open",5,"8","Sound effects and short loops"),("MusicGen",3,"8","Older, simple instrumentals")]),
+ ("Image editing & upscaling", [("Qwen-Image-Edit",20,"16","Edit pictures by typing what you want"),
+   ("SUPIR",12,"12","Restores blurry photos"),("Real-ESRGAN",0.1,"2","Quick upscaling"),("BiRefNet",1,"4","Removes backgrounds")]),
+ ("Image generation", [("GPT Image 2.6",0,"-","Top of the blind-vote boards, with 2.5"),("Muse Image 2",0,"-","Near the top, from Meta"),
+   ("MAI-Image 2.7",0,"-","Near the top, from Microsoft"),("Nano Banana 3",0,"-","Google, strong image making and editing"),
+   ("FLUX 3.1 Image",0,"-","Black Forest Labs, high quality"),("Ming-Image-0.2",16,"12","Downloadable, a top open model for design"),
+   ("Qwen-Image-2.1",20,"16","Downloadable, a top open model, good text"),("FLUX.2",30,"16","Downloadable, consistent, high resolution"),
+   ("Stable Diffusion XL",7,"8","Older but light, huge add-on library")]),
+ ("Video generation", [
+   ("Wan 3.0",0,"-","Top of a Nov 2026 leaderboard, with sound"),
+   ("MiniMax H3",43,"24+","Best downloadable; licence bans US, EU, UK, South Korea"),
+   ("Seedance 2.5",0,"-","Long story shots, strong at animating pictures"),
+   ("Gemini Omni Flash",0,"-","Great all-rounder"),("FLUX 3",0,"-","Lots of control, with sound"),
+   ("SkyReels V4",0,"-","Strong at animating pictures"),("Kling 4.0",0,"-","Long 4K clips, action"),
+   ("Veo 3.1",0,"-","Cinematic 4K"),("Runway Gen-4.5",0,"-","Editing tools for creators"),
+   ("Luma Ray3.2",0,"-","Long HDR clips"),("Grok Imagine",0,"-","Quick cheap clips"),
+   ("LTX-2.5",30,"32","Downloadable, sound, up to 4K; some report 12 GB works"),
+   ("HunyuanVideo 1.5",20,"14","Good quality on one consumer GPU"),
+   ("Wan 2.2",30,"24","Reliable, free licence; compressed versions need less"),
+   ("Kandinsky 6.0 Video",20,"16","Video with sound"),("CogVideoX 1.5",20,"24","Older, animates pictures"),
+   ("Mochi 1",20,"24","Older, smooth motion"),("FramePack F1",30,"6","Long clips on weak GPUs")]),
+ ("Online only", [("ChatGPT",0,"-","Runs on OpenAI's servers"),("Claude",0,"-","Runs on Anthropic's servers"),("Gemini",0,"-","Runs on Google's servers")]),
 ]
+
+# Stronger models this PC cannot run, listed first.  Leaderboards disagree on the exact order.
+_CLOUD, _BIG = "Online only", "Needs a server"
+TOP = {
+ "Chat & writing": [("Claude Opus 5.6","Leads several overall rankings",_CLOUD),("GPT-6.3 Astra","Top all-rounder, strong agent",_CLOUD),
+   ("Claude Fable 5.2","Deep, careful answers",_CLOUD),("Gemini 4 Neon","Strong at professional work",_CLOUD),
+   ("Kimi K3.1 Pro","Top open-weight model, huge",_BIG)],
+ "Coding": [("GPT-6.3 Astra","Leads several coding rankings",_CLOUD),("Claude Opus 5.6","Leads others, great coding agent",_CLOUD),
+   ("Claude Fable 5.2","Hard, long coding tasks",_CLOUD),("Gemini 4 Neon","Strong coder",_CLOUD),
+   ("Kimi K3.1 Pro","Leading open coder",_BIG),("DeepSeek V4.1-Flash","Fast open coder",_BIG),("GLM-5.3","Open coding agent",_BIG)],
+ "Reasoning & math": [("GPT-6.3 Astra","Top reasoning and math",_CLOUD),("Gemini 4 Neon","Very close on reasoning",_CLOUD),
+   ("Claude Fable 5.2","Very close on reasoning",_CLOUD)],
+ "Reading images": [("Gemini 4 Neon","Pictures, documents, video",_CLOUD),("Claude Opus 5.6","Screenshots and documents",_CLOUD),
+   ("GPT-6.3 Astra","General image understanding",_CLOUD)],
+}
+
+CATS.append(("Translation", [("translategemma:12b","TranslateGemma 12B",8.1,"Made only for translating"),
+   ("translategemma:4b","TranslateGemma 4B",3.3,"Lighter translator")]))
 
 def setup(data):
     global STORE
@@ -130,14 +178,16 @@ class ModelsApi:
                 real = next((h for h in have if h in (tag, tag + ":latest") or h.startswith(tag + "-")), None)
                 items.append({"tag": real or tag, "name": name, "gb": gb, "vram": need, "best": best, "fit": fit,
                               "installed": bool(real)})
-            cats.append({"title": title, "items": items})
+            top = [{"tag": "", "name": n, "gb": 0, "vram": "-", "best": b, "installed": False, "fit": f} for n, b, f in TOP.get(title, [])]
+            cats.append({"title": title, "items": top + items})
         mine = [{"tag": n, "name": n, "gb": round(z / 1e9, 1), "vram": round(z / 1e9 * 1.15 + 1), "best": "Already on your PC",
                  "installed": True, "fit": ""} for n, z in sorted(have.items())]
         if mine:
             cats.insert(0, {"title": "On your PC", "items": mine})
         for title, rows in OTHER:
             cats.append({"title": title, "items": [{"tag": "", "name": n, "gb": gb, "vram": v, "best": b, "installed": False,
-                         "fit": "Online only" if not gb else ""} for n, gb, v, b in rows]})
+                         "fit": "Online only" if not gb else
+                         "Needs more VRAM than you have" if vram and int(str(v).split("-")[0].rstrip("+")) > vram + 0.5 else ""} for n, gb, v, b in rows]})
         disk = STORE if os.path.isdir(STORE) else os.path.dirname(STORE)
         return {"cats": cats, "files": _ggufs(), "vram": vram, "ram": ram, "up": up, "folder": STORE, "organized": _organized(),
                 "free": int(shutil.disk_usage(disk if os.path.isdir(disk) else os.path.expanduser("~")).free / 2**30)}
@@ -234,8 +284,8 @@ async function mpFile(n,add){const f=MP.files[n];if(!await ask(add?'Add to the a
 async function mpAny(){const t=$('#mpany').value.trim().replace(/^ollama (run|pull) /,'');if(!t)return;await A().mp_install(t);toast('Downloading '+t);mpAnyWatch(t)}
 async function mpAnyWatch(t){const j=await A().mp_job(t);if(!j)return;if(!j.done){$('#mpinfo').textContent=t+': '+j.pct+'%';return setTimeout(()=>mpAnyWatch(t),1000)}toast(j.error||t+' installed');mpLoad()}
 async function mpView(i,k){const m=MP.cats[i].items[k],web=!m.tag;
- modal(`<h3>${esc(m.name)}</h3><p><b>Best at:</b> ${esc(m.best)}<br><b>Storage:</b> ${m.gb?'about '+m.gb+' GB':'none (online)'}<br><b>VRAM expected:</b> ${m.gb?'about '+m.vram+' GB':'none'}<br>
- <span class="mwarn">${esc(m.fit)}</span>${web&&m.gb?'<br>Needs a separate engine such as ComfyUI, so it cannot be installed from here yet.':''}</p><p class="mute" id="mpst"></p>
+ modal(`<h3>${esc(m.name)}</h3><p><b>Best at:</b> ${esc(m.best)}<br><b>Storage:</b> ${m.gb?'about '+m.gb+' GB':'nothing you can install here'}<br><b>VRAM expected:</b> ${m.gb?'about '+m.vram+' GB':'none'}<br>
+ <span class="mwarn">${esc(m.fit)}</span>${web&&m.gb?'<br>Needs its own app or engine to run, so it cannot be installed from here yet.':''}</p><p class="mute" id="mpst"></p>
  <div class="mrow"><button class="btn" id="mpx">Close</button>${web?(m.gb?'<button class="btn pri" id="mpw">Open download page</button>':''):m.installed?'<button class="btn" id="mpu">Uninstall</button>':'<button class="btn pri" id="mpi">Install</button>'}</div>`);
  const off=()=>$('#modal').classList.remove('on');$('#mpx').onclick=off;
  if($('#mpw'))$('#mpw').onclick=()=>A().mp_open(m.name);
