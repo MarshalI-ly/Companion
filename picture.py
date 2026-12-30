@@ -2,6 +2,7 @@
 import glob, json, os, random, socket, subprocess, time, urllib.parse, urllib.request, uuid
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+DEFAULT_CLIP = "qwen_3_4b.safetensors"
 
 
 def _find():
@@ -19,8 +20,38 @@ def _find():
     return py, os.path.dirname(os.path.dirname(main)), paths, os.path.join(base, "ComfyUI-Shared")
 
 
-def graph(prompt, images, seed):
-    """The exported klein workflow, for 0, 1 or 2 reference pictures. Image 1 sets the output size."""
+def list_loras(folder=None):
+    """Return available .safetensors LoRA filenames (relative to ComfyUI's loras folder)."""
+    roots = []
+    if folder:
+        roots.append(folder)
+    try:
+        _, cwd, _, shared = _find()
+        roots += [
+            os.path.join(shared, "models", "loras"),
+            os.path.join(cwd, "ComfyUI", "models", "loras"),
+        ]
+    except Exception:
+        pass
+    seen, out = set(), []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _, files in os.walk(root):
+            for f in files:
+                if f.lower().endswith(".safetensors"):
+                    rel = os.path.relpath(os.path.join(dirpath, f), root).replace("\\", "/")
+                    if rel not in seen:
+                        seen.add(rel)
+                        out.append(rel)
+    return sorted(out)
+
+
+def graph(prompt, images, seed, loras=None, clip_name=None):
+    """
+    The exported klein workflow, for 0, 1 or 2 reference pictures. Image 1 sets the output size.
+    loras: optional list of dicts/tuples: [{"name": "...", "strength": 0.85}, ...]
+    """
     g = {}
 
     def node(key, kind, **inputs):
@@ -28,7 +59,13 @@ def graph(prompt, images, seed):
         return [key, 0]
 
     model = node("unet", "UNETLoader", unet_name="flux-2-klein-4b-fp8.safetensors", weight_dtype="default")
-    clip = node("clip", "CLIPLoader", clip_name="qwen_3_4b.safetensors", type="flux2", device="default")
+    for idx, item in enumerate(loras or []):
+        name = item.get("name") if isinstance(item, dict) else item[0]
+        strength = float(item.get("strength", 0.85) if isinstance(item, dict) else item[1])
+        if name:
+            model = node(f"lora{idx}", "LoraLoaderModelOnly", model=model, lora_name=name, strength_model=strength)
+
+    clip = node("clip", "CLIPLoader", clip_name=(clip_name or DEFAULT_CLIP), type="flux2", device="default")
     vae = node("vae", "VAELoader", vae_name="flux2-vae.safetensors")
     pos = node("text", "CLIPTextEncode", text=prompt, clip=clip)
     neg = node("zero", "ConditioningZeroOut", conditioning=pos)
@@ -70,11 +107,11 @@ def _upload(api, data):
 
 def _start(log):
     py, cwd, paths, shared = _find()
-    with socket.socket() as s:  # any free port
+    with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     cmd = [py, "-s", os.path.join("ComfyUI", "main.py"), "--listen", "127.0.0.1", "--port", str(port),
-           "--disable-auto-launch", "--disable-api-nodes"]  # no online nodes: everything stays on this PC
+           "--disable-auto-launch", "--disable-api-nodes"]
     if paths:
         cmd += ["--extra-model-paths-config", paths]
     for flag, folder in (("--input-directory", "input"), ("--output-directory", "output")):
@@ -93,7 +130,7 @@ def _stop(proc):
         proc.kill()
 
 
-def make(prompt, images, folder, cancelled):
+def make(prompt, images, folder, cancelled, loras=None, clip_name=None):
     """images: list of jpeg bytes. Returns the path of the new picture. ComfyUI is closed again afterwards."""
     os.makedirs(folder, exist_ok=True)
     logfile = os.path.join(folder, "comfy.log")
@@ -119,7 +156,8 @@ def make(prompt, images, folder, cancelled):
                 except OSError:
                     pass
             names = [_upload(api, d) for d in images[:2]]
-            body = {"prompt": graph(prompt, names, random.getrandbits(48)), "client_id": uuid.uuid4().hex}
+            payload = graph(prompt, names, random.getrandbits(48), loras=loras, clip_name=clip_name)
+            body = {"prompt": payload, "client_id": uuid.uuid4().hex}
             pid = json.loads(_call(api + "/prompt", json.dumps(body).encode()))["prompt_id"]
             while True:
                 wait()
