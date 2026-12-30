@@ -819,6 +819,15 @@ PICTURE_DOC = ("\nYou CAN make pictures. [[PICTURE: detailed prompt]] makes one 
                "swap the order. The app itself asks him for permission every time, so never ask in chat, just write the tag, closed with two brackets ]]. Never say you are making a picture unless that same reply has the tag. Add | reuse after the prompt to use the images from his earlier request again. No video.\n")
 
 
+def _enabled_loras(data_dir):
+    try:
+        with open(os.path.join(data_dir, "models", "loras.json"), encoding="utf-8") as f:
+            return [{"name": x["file"], "strength": max(0.0, min(1.5, float(x.get("strength", 0.85))))}
+                    for x in json.load(f) if x.get("enabled") and x.get("file")]
+    except Exception:  # no or broken settings file: make the picture without LoRAs
+        return []
+
+
 def tool_picture(arg, ask=True):
     if S.get("auto"):
         return "Only when he asks."
@@ -835,7 +844,8 @@ def tool_picture(arg, ask=True):
             http_json(OLLAMA + "/api/generate", {"model": m, "keep_alive": 0}, timeout=60)
         js("onSys('Making the picture. Hold F12 to cancel.')")
         path = picture.make(prompt, [base64.b64decode(b) for b in refs], os.path.join(DATA, "pictures"),
-                            lambda: bool(S.get("stop")) or _f12())
+                            lambda: bool(S.get("stop")) or _f12(),
+                            loras=_enabled_loras(DATA) or None)
         with open(path, "rb") as f:
             js("onPic(%s)" % json.dumps("data:image/png;base64," + base64.b64encode(f.read()).decode()))
         return "Done. He can see it in the chat. It is saved as " + path
@@ -2965,6 +2975,7 @@ def _pop_notices():
 
 
 models_page.setup(DATA)
+picture.EXTRA_LORAS = os.path.join(DATA, "models", "loras")
 
 
 # ---- commands he types himself: they run the tool directly, without asking the model

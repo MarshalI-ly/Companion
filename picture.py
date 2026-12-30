@@ -3,6 +3,7 @@ import glob, json, os, random, socket, subprocess, time, urllib.parse, urllib.re
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULT_CLIP = "qwen_3_4b.safetensors"
+EXTRA_LORAS = ""  # the app's own loras folder, set by companion.py
 
 
 def _find():
@@ -20,30 +21,26 @@ def _find():
     return py, os.path.dirname(os.path.dirname(main)), paths, os.path.join(base, "ComfyUI-Shared")
 
 
-def list_loras(folder=None):
-    """Return available .safetensors LoRA filenames (relative to ComfyUI's loras folder)."""
-    roots = []
-    if folder:
-        roots.append(folder)
+def lora_dirs(folder=None):
+    """Every folder LoRAs are picked up from (used by the Models page and by ComfyUI itself)."""
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Comfy-Desktop")
+    dirs = [folder, EXTRA_LORAS, os.environ.get("COMFYUI_LORAS")]
+    if os.environ.get("LOCALAPPDATA"):
+        dirs.append(os.path.join(base, "ComfyUI-Shared", "models", "loras"))
     try:
-        _, cwd, _, shared = _find()
-        roots += [
-            os.path.join(shared, "models", "loras"),
-            os.path.join(cwd, "ComfyUI", "models", "loras"),
-        ]
+        dirs.append(os.path.join(_find()[1], "ComfyUI", "models", "loras"))  # the install that gets run
     except Exception:
         pass
-    seen, out = set(), []
-    for root in roots:
-        if not os.path.isdir(root):
-            continue
+    return list(dict.fromkeys(d for d in dirs if d and os.path.isdir(d)))
+
+
+def list_loras(folder=None):
+    """Return available .safetensors LoRA filenames (relative to their loras folder)."""
+    out = set()
+    for root in lora_dirs(folder):
         for dirpath, _, files in os.walk(root):
-            for f in files:
-                if f.lower().endswith(".safetensors"):
-                    rel = os.path.relpath(os.path.join(dirpath, f), root).replace("\\", "/")
-                    if rel not in seen:
-                        seen.add(rel)
-                        out.append(rel)
+            out.update(os.path.relpath(os.path.join(dirpath, f), root).replace("\\", "/")
+                       for f in files if f.lower().endswith(".safetensors"))
     return sorted(out)
 
 
@@ -63,7 +60,7 @@ def graph(prompt, images, seed, loras=None, clip_name=None):
         name = item.get("name") if isinstance(item, dict) else item[0]
         strength = float(item.get("strength", 0.85) if isinstance(item, dict) else item[1])
         if name:
-            model = node(f"lora{idx}", "LoraLoaderModelOnly", model=model, lora_name=name, strength_model=strength)
+            model = node(f"lora{idx}", "LoraLoaderModelOnly", model=model, lora_name=name.replace("/", os.sep), strength_model=strength)
 
     clip = node("clip", "CLIPLoader", clip_name=(clip_name or DEFAULT_CLIP), type="flux2", device="default")
     vae = node("vae", "VAELoader", vae_name="flux2-vae.safetensors")
@@ -114,6 +111,13 @@ def _start(log):
            "--disable-auto-launch", "--disable-api-nodes"]
     if paths:
         cmd += ["--extra-model-paths-config", paths]
+    # tell ComfyUI about every folder the Models page lists (JSON is valid YAML)
+    extra = {"app%d" % i: {"loras": d} for i, d in enumerate(lora_dirs())}
+    if extra:
+        cfg = os.path.join(os.path.dirname(log.name), "lora-paths.yaml")
+        with open(cfg, "w", encoding="utf-8") as f:
+            json.dump(extra, f)
+        cmd += ["--extra-model-paths-config", cfg]
     for flag, folder in (("--input-directory", "input"), ("--output-directory", "output")):
         if os.path.isdir(os.path.join(shared, folder)):
             cmd += [flag, os.path.join(shared, folder)]

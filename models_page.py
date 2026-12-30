@@ -1,6 +1,7 @@
 """Models section: catalog, PC check, install / uninstall through Ollama."""
 import json, os, shutil, subprocess, threading, time, urllib.parse, urllib.request, webbrowser
 import psutil
+import picture
 
 OLLAMA = "http://localhost:11434"
 NOWIN = 0x08000000
@@ -292,21 +293,7 @@ def _unlink_store():
     time.sleep(4)
 
 def _comfy_lora_dirs():
-    dirs = []
-    if os.environ.get("COMFYUI_LORAS"):
-        dirs.append(os.environ["COMFYUI_LORAS"])
-    local = os.environ.get("LOCALAPPDATA", "")
-    if local:
-        installs_root = os.path.join(local, "Comfy-Desktop", "ComfyUI-Installs")
-        dirs.append(os.path.join(local, "Comfy-Desktop", "ComfyUI-Shared", "models", "loras"))
-        if os.path.isdir(installs_root):
-            for name in os.listdir(installs_root):
-                p = os.path.join(installs_root, name, "ComfyUI", "models", "loras")
-                if os.path.isdir(p):
-                    dirs.append(p)
-    if STORE:
-        dirs.append(os.path.join(STORE, "loras"))
-    return [d for d in dirs if d and os.path.isdir(d)]
+    return picture.lora_dirs()
 
 def _loras():
     seen, found = set(), []
@@ -506,12 +493,12 @@ function mpLoraPanel(){
   items.map((l,n)=>`<div class="mrw"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="ml_on_${n}" ${l.enabled?'checked':''}><b>${esc(l.name)}</b></label><span class="mute">${esc(l.file)}</span><span class="sp"></span><input class="in" id="ml_str_${n}" type="number" step="0.05" min="0" max="1.5" value="${l.strength}" style="width:82px"><button class="btn" onclick="mpSaveLoras()">Save</button></div>`).join('')+`</div>`;
 }
 async function mpSaveLoras(){
- const items=((MP.loras&&MP.loras.items)||[]).map((l,n)=>({
+ const items=((MP.loras&&MP.loras.items)||[]).map((l,n)=>{const v=parseFloat($('#ml_str_'+n)?.value);return {
   name:l.name,
   file:l.file,
   enabled:!!$('#ml_on_'+n)?.checked,
-  strength:parseFloat($('#ml_str_'+n)?.value)||0.85
- }));
+  strength:Number.isFinite(v)?v:0.85
+ }});
  const e=await A().mp_lora_save(items);
  toast(e||'LoRAs saved');
  mpLoad();
