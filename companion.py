@@ -421,8 +421,7 @@ def _summarize(folder):
     summ = (r.get("message", {}).get("content") or "").strip()
     if not summ:
         raise RuntimeError("empty summary")
-    write(os.path.join(folder, "summary.md"), head + summ + "\n")
-    os.remove(cf)
+    write(os.path.join(folder, "summary.md"), head + summ + "\n")  # chat.json stays: she can look things up in it
 
 
 def sess_background():
@@ -458,6 +457,35 @@ def sess_background():
         greet_start()
     except Exception:
         S["busy"] = False
+
+
+COMMON = set("that this with what have your just like they them then when make from about want know will can could would "
+             "should there here some more good yeah okay dont does did you the and for are was but not how".split())
+
+
+def recall_chats(text):
+    """Old chat lines that fit the message, plus how the last chat ended."""
+    keys = lambda t: set(re.findall(r"[a-z0-9]{3,}", t.lower())) - COMMON
+    want, hits, last, n = keys(text), [], [], 0
+    for d in sorted(os.listdir(SESS_DIR)):
+        if d == SESS_ID:
+            continue
+        lines = _jload(os.path.join(SESS_DIR, d, "chat.json"), [])
+        if lines:
+            last = [(d, l) for l in lines[-8:]]
+        for l in lines:
+            score = len(want & keys(l.get("text", "")))
+            if score:
+                n += 1
+                hits.append((score, n, d, l))
+    fmt = lambda d, l: "[%s] %s: %s" % (d[:10], "He" if l.get("role") == "user" else "You", " ".join(l.get("text", "").split())[:250])
+    best = sorted(sorted(hits, key=lambda h: h[:2], reverse=True)[:10], key=lambda h: h[1])
+    out = ""
+    if best:
+        out += "\n\n# From older chats (word for word)\n" + "\n".join(fmt(d, l) for _, _, d, l in best)
+    if last:
+        out += "\n\n# How your last chat ended\n" + "\n".join(fmt(d, l) for d, l in last)
+    return out
 
 
 def session_notes():
@@ -553,7 +581,8 @@ def build_system(user_text):
             + tools_doc() + f"Existing memory files: {', '.join(files)}\n\n## core\n"
             + read(os.path.join(MEM_DIR, "core.md"))[-3000:]
             + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else "")
-            + ("\n\n# Past sessions (your own summaries of earlier chats, oldest first)\n" + session_notes() if session_notes() else ""))
+            + ("\n\n# Past sessions (your own summaries of earlier chats, oldest first)\n" + session_notes() if session_notes() else "")
+            + recall_chats(user_text))
 
 
 NUDGE_IDLE = ("[Automatic note, not from him: it has been quiet for a while. If you have something natural to say to "
@@ -3673,6 +3702,46 @@ class Api(models_page.ModelsApi):
             write(p, "")
         return fn
 
+    def gal_list(self, kind, limit=60):
+        """Newest first. kind: 'sent' = what he attached, 'hers' = what she made."""
+        if kind == "sent":
+            root, files = SESS_DIR, glob.glob(os.path.join(glob.escape(SESS_DIR), "*", "media", "*.jpg"))
+        else:
+            root = os.path.join(DATA, "pictures")
+            files = glob.glob(os.path.join(glob.escape(root), "*.png"))
+        files.sort(key=os.path.getmtime, reverse=True)
+        items = []
+        for f in files[:int(limit)]:
+            try:
+                im = Image.open(f).convert("RGB")
+                im.thumbnail((220, 220))
+                items.append({"id": os.path.relpath(f, root), "thumb": "data:image/jpeg;base64," + _b64jpeg(im)})
+            except Exception:
+                pass
+        return {"items": items, "total": len(files)}
+
+    def _gal_path(self, kind, n):
+        root = SESS_DIR if kind == "sent" else os.path.join(DATA, "pictures")
+        f = os.path.realpath(os.path.join(root, n))
+        ok = f.startswith(os.path.realpath(root) + os.sep) and f.lower().endswith((".jpg", ".png")) and os.path.isfile(f)
+        return f if ok else ""
+
+    def gal_get(self, kind, n):
+        f = self._gal_path(kind, n)
+        if not f:
+            return ""
+        with open(f, "rb") as h:
+            mime = "png" if f.lower().endswith(".png") else "jpeg"
+            return "data:image/%s;base64,%s" % (mime, base64.b64encode(h.read()).decode())
+
+    def gal_del(self, kind, n):
+        f = self._gal_path(kind, n)
+        if f:
+            os.remove(f)
+            for k in ("latestpic", "prevpic", "lastpics", "pics"):  # don't keep editing a deleted picture
+                S.pop(k, None)
+        return bool(f)
+
     def mem_del(self, n):
         os.remove(os.path.join(MEM_DIR, os.path.basename(n)))
         return True
@@ -4005,10 +4074,12 @@ body.compact .msg{padding:6px 11px;margin:4px 0;font-size:13px}
   <textarea id="pers" class="ed"></textarea></section>
  <section class="view" id="v-mem"><h2>Memory</h2><div class="split">
   <div class="memside"><div id="memlist"></div><button class="btn" id="mnew">New file</button>
-  <button class="btn" id="mopen">Open folder</button></div>
+  <button class="btn" id="mopen">Open folder</button><button class="btn" id="mgal">&#128444; Gallery</button></div>
   <div class="memmain"><div class="tools"><button class="btn pri" id="msave">Save file</button>
   <button class="btn" id="mdel">Delete</button><span id="memname" class="mute"></span></div>
-  <textarea id="memtxt" class="ed"></textarea></div></div></section>
+  <textarea id="memtxt" class="ed"></textarea></div></div>
+  <div id="gal" style="display:none"><button class="btn" id="gback">&#8592; Memory files</button>
+  <h3>What you sent</h3><div id="g-sent"></div><h3>What she sent</h3><div id="g-hers"></div></div></section>
  <section class="view" id="v-mon"><h2>Monitor</h2><div id="stats"></div></section>
  <section class="view" id="v-models"><h2>Models</h2><p class="mute" id="mpinfo"></p>
   <p><button class="btn" onclick="A().mp_open('')">Open models folder</button></p><div id="mplist"></div></section>
@@ -4229,6 +4300,17 @@ async function init(){const b=await A().boot();CFG=b.cfg;$('#ver').textContent='
  $('#msave').onclick=async()=>{if(memCur){await A().mem_write(memCur,$('#memtxt').value);toast('Saved '+memCur)}};
  $('#mnew').onclick=async()=>{const n=await ask('New memory file','Name (letters and numbers):',{input:true,ok:'Create'});if(n)refreshMem(await A().mem_new(n))};
  $('#mdel').onclick=async()=>{if(memCur&&await ask('Delete',esc(memCur)+'?',{ok:'Delete'})){await A().mem_del(memCur);memCur=null;$('#memtxt').value='';$('#memname').textContent='';refreshMem()}};
+ const galShow=on=>{$('#v-mem .split').style.display=on?'none':'';$('#gal').style.display=on?'':'none';if(on){galLoad('sent',60);galLoad('hers',60)}};
+ async function galLoad(kind,limit){const r=await A().gal_list(kind,limit),box=$('#g-'+kind);box.innerHTML='';box.style.cssText='display:flex;flex-wrap:wrap;gap:10px';
+  if(!r.items.length){box.textContent='Nothing here yet.';return}
+  r.items.forEach(it=>{const c=document.createElement('div');c.style.cssText='display:flex;flex-direction:column;gap:4px;align-items:center';
+   const i=document.createElement('img');i.src=it.thumb;i.style.cssText='width:140px;height:140px;object-fit:cover;border-radius:10px;cursor:pointer';
+   i.onclick=async()=>picOpen(await A().gal_get(kind,it.id));
+   const b=document.createElement('button');b.className='btn';b.textContent='Delete';
+   b.onclick=async()=>{if(await ask('Delete picture','This removes it for good.',{ok:'Delete'})){await A().gal_del(kind,it.id);galLoad(kind,limit)}};
+   c.append(i,b);box.appendChild(c)});
+  if(r.total>r.items.length){const m=document.createElement('button');m.className='btn';m.textContent='Show more';m.onclick=()=>galLoad(kind,limit+60);box.appendChild(m)}}
+ $('#mgal').onclick=()=>galShow(true);$('#gback').onclick=()=>galShow(false);
  $('#mopen').onclick=()=>A().open_folder();
  $('#wmin').onclick=()=>A().win_min();$('#wmax').onclick=()=>A().win_max();$('#wx').onclick=()=>A().win_close();
  applyUI();show('chat');initFace();wireShared();scr=b.flags.screen;updFlags();refreshModels();poll();setInterval(poll,2500)}
