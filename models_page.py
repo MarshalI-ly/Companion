@@ -291,6 +291,54 @@ def _unlink_store():
     subprocess.Popen([app] if app else ["ollama", "serve"], creationflags=NOWIN)
     time.sleep(4)
 
+def _comfy_lora_dirs():
+    dirs = []
+    if os.environ.get("COMFYUI_LORAS"):
+        dirs.append(os.environ["COMFYUI_LORAS"])
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        installs_root = os.path.join(local, "Comfy-Desktop", "ComfyUI-Installs")
+        dirs.append(os.path.join(local, "Comfy-Desktop", "ComfyUI-Shared", "models", "loras"))
+        if os.path.isdir(installs_root):
+            for name in os.listdir(installs_root):
+                p = os.path.join(installs_root, name, "ComfyUI", "models", "loras")
+                if os.path.isdir(p):
+                    dirs.append(p)
+    if STORE:
+        dirs.append(os.path.join(STORE, "loras"))
+    return [d for d in dirs if d and os.path.isdir(d)]
+
+def _loras():
+    seen, found = set(), []
+    for root in _comfy_lora_dirs():
+        for dirpath, _, files in os.walk(root):
+            for f in files:
+                if f.lower().endswith(".safetensors"):
+                    rel = os.path.relpath(os.path.join(dirpath, f), root).replace("\\", "/")
+                    if rel not in seen:
+                        seen.add(rel)
+                        found.append({"file": rel, "path": os.path.join(dirpath, f)})
+    return sorted(found, key=lambda x: x["file"].lower())
+
+def _lora_cfg_path():
+    return os.path.join(STORE or os.path.expanduser("~"), "loras.json")
+
+def _load_lora_cfg():
+    p = _lora_cfg_path()
+    if not os.path.isfile(p):
+        return []
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def _save_lora_cfg(items):
+    os.makedirs(os.path.dirname(_lora_cfg_path()), exist_ok=True)
+    with open(_lora_cfg_path(), "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2)
+
 class ModelsApi:
     def mp_list(self):
         try:
@@ -356,7 +404,7 @@ class ModelsApi:
                 "can": ", ".join(k for k in m["kinds"] if k) or "General chat and everyday tasks",
                 "perf": "Runs on their servers, so your PC does not slow it down. Needs internet"} for n, m in online.items()]})
         disk = STORE if os.path.isdir(STORE) else os.path.dirname(STORE)
-        return {"cats": cats, "files": _ggufs(), "vram": vram, "ram": ram, "up": up, "folder": STORE,
+        return {"cats": cats, "files": _ggufs(), "loras": self.mp_loras(), "vram": vram, "ram": ram, "up": up, "folder": STORE,
                 "free": int(shutil.disk_usage(disk if os.path.isdir(disk) else os.path.expanduser("~")).free / 2**30)}
 
     def mp_install(self, tag):
@@ -407,6 +455,39 @@ class ModelsApi:
         except Exception as e:
             return str(e)
 
+    def mp_loras(self):
+        files = _loras()
+        saved = {x.get("file"): x for x in _load_lora_cfg() if isinstance(x, dict)}
+        merged = []
+        for item in files:
+            rel = item["file"]
+            prev = saved.get(rel, {})
+            merged.append({
+                "name": prev.get("name") or os.path.splitext(os.path.basename(rel))[0],
+                "file": rel,
+                "strength": float(prev.get("strength", 0.85)),
+                "enabled": bool(prev.get("enabled", False)),
+            })
+        return {"files": files, "items": merged}
+
+    def mp_lora_save(self, items):
+        clean = []
+        for x in (items or []):
+            if not isinstance(x, dict) or not x.get("file"):
+                continue
+            try:
+                strength = max(0.0, min(1.5, float(x.get("strength", 0.85))))
+            except Exception:
+                strength = 0.85
+            clean.append({
+                "name": str(x.get("name") or x["file"]).strip(),
+                "file": str(x["file"]),
+                "strength": strength,
+                "enabled": bool(x.get("enabled", False)),
+            })
+        _save_lora_cfg(clean)
+        return ""
+
 SNIPPET = r"""<style>.mrw{display:flex;gap:10px;align-items:center;padding:7px 0}.mrw b{font-weight:600}.mrw .sp{flex:1}
 .mwarn{color:#fbbf24;font-size:12px}.mok{color:#34d399;font-size:12px}</style><script>
 let MP=null,MPV='';
@@ -414,10 +495,27 @@ async function mpLoad(){if(!MP)$('#mplist').innerHTML='<p class="mute">Checking 
  $('#mpinfo').textContent=`Your PC: ${MP.vram?MP.vram+' GB VRAM':'GPU unknown'}, ${MP.ram} GB RAM, ${MP.free} GB free`+(MP.up?'':' — Ollama is not running');
  $('#mplist').innerHTML=`<div class="panel"><div class="mrw"><input class="in" id="mpq" placeholder="Search models" style="flex:1" oninput="mpFind(this.value)"></div>
  <div class="mrw"><input class="in" id="mpany" placeholder="Install any Ollama model by name" style="flex:1"><button class="btn" onclick="mpAny()">Install</button></div></div>`+
- (MP.files.length?`<div class="panel"><h3>Model files found on your PC</h3>${MP.files.map((f,n)=>`<div class="mrw"><span style="word-break:break-all">${esc(f.split(/[\\/]/).pop())}</span><span class="sp"></span><button class="btn" onclick="mpFile(${n},false)">Move to folder</button><button class="btn" onclick="mpFile(${n},true)">Add to app</button></div>`).join('')}</div>`:'')+MP.cats.map((c,i)=>(i===(MP.cats[0].title==='On your PC'?1:0)?'<div class="panel" id="mpdl" style="display:none"></div>':'')+`<div class="panel"><h3>${esc(c.title)}</h3>${c.items.map((m,k)=>`<div class="mrw"><span>${k+1}.</span><b>${esc(m.name)}</b> <span class="mute">${esc(m.kind||'')}</span>
+ (MP.files.length?`<div class="panel"><h3>Model files found on your PC</h3>${MP.files.map((f,n)=>`<div class="mrw"><span style="word-break:break-all">${esc(f.split(/[\\/]/).pop())}</span><span class="sp"></span><button class="btn" onclick="mpFile(${n},false)">Move to folder</button><button class="btn" onclick="mpFile(${n},true)">Add to app</button></div>`).join('')}</div>`:'')+mpLoraPanel()+MP.cats.map((c,i)=>(i===(MP.cats[0].title==='On your PC'?1:0)?'<div class="panel" id="mpdl" style="display:none"></div>':'')+`<div class="panel"><h3>${esc(c.title)}</h3>${c.items.map((m,k)=>`<div class="mrw"><span>${k+1}.</span><b>${esc(m.name)}</b> <span class="mute">${esc(m.kind||'')}</span>
  ${m.installed?'<span class="mok">Installed</span>':''}<span class="mwarn">${esc(m.fit)}</span><span class="sp"></span><button class="btn" onclick="mpView(${i},${k})">View</button></div>`).join('')}</div>`).join('')}
 function mpFind(q){q=q.toLowerCase();document.querySelectorAll('#mplist .panel').forEach((p,n)=>{if(!n||p.id==='mpdl')return;let any=false;
  p.querySelectorAll('.mrw').forEach(r=>{const hit=r.textContent.toLowerCase().includes(q);r.style.display=hit?'':'none';any=any||hit});p.style.display=any?'':'none'})}
+function mpLoraPanel(){
+ const items=(MP.loras&&MP.loras.items)||[];
+ if(!items.length)return '';
+ return `<div class="panel" id="mploras"><h3>ComfyUI LoRAs</h3>`+
+  items.map((l,n)=>`<div class="mrw"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="ml_on_${n}" ${l.enabled?'checked':''}><b>${esc(l.name)}</b></label><span class="mute">${esc(l.file)}</span><span class="sp"></span><input class="in" id="ml_str_${n}" type="number" step="0.05" min="0" max="1.5" value="${l.strength}" style="width:82px"><button class="btn" onclick="mpSaveLoras()">Save</button></div>`).join('')+`</div>`;
+}
+async function mpSaveLoras(){
+ const items=((MP.loras&&MP.loras.items)||[]).map((l,n)=>({
+  name:l.name,
+  file:l.file,
+  enabled:!!$('#ml_on_'+n)?.checked,
+  strength:parseFloat($('#ml_str_'+n)?.value)||0.85
+ }));
+ const e=await A().mp_lora_save(items);
+ toast(e||'LoRAs saved');
+ mpLoad();
+}
 async function mpJobs(){if(!$('#mpdl'))return;const J=await A().mp_jobs(),box=$('#mpdl');if(!box)return;
  const rows=Object.entries(J).filter(([t,j])=>!j.done||j.error),all=MP.cats.flatMap(c=>c.items);
  box.style.display=rows.length?'':'none';
