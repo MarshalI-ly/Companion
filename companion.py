@@ -831,6 +831,18 @@ def _enabled_loras(data_dir):
         return []
 
 
+# a message that asks to change the picture from a moment ago: "make her hair red", "can you remove the hat"
+EDIT_RE = re.compile(r"^\s*(?:(?:ok(?:ay)?|now|and|but|also|pls|please|yo|hey|nah|no)\b[\s,]*)*(?:(?:can|could) (?:you|u) )?(?:(?:pls|please|just) )?"
+                     r"(?:change|fix|remove|add|replace|erase|swap|recolou?r|edit|turn (?:it|her|him|the)\b|give (?:her|him|it)\b|put\b|"
+                     r"make (?:it|her|him|them|that|the)\b)", re.I)
+NOT_PIC_RE = re.compile(r"\b(file|script|code|folder|rule|personality|persona|setting|reminder|volume|memory|app|window)s?\b", re.I)
+
+
+def wants_edit(text):
+    return bool(S.get("latestpic") and time.time() - S.get("picat", 0) < 900
+                and EDIT_RE.search(text or "") and not NOT_PIC_RE.search(text or ""))
+
+
 def tool_picture(arg, ask=True):
     if S.get("auto"):
         return "Only when he asks."
@@ -839,8 +851,12 @@ def tool_picture(arg, ask=True):
     refs = (S.get("lastpics") if flag == "reuse" else S.get("pics")) or []
     if not prompt:
         return "Write what the picture should show."
-    if flag == "edit":  # the last picture in the chat is image 1, anything he just attached is image 2
-        base = S.get("prevpic") if refs else S.get("latestpic")
+    if flag == "edit":  # the last picture is image 1; a new attachment is image 2 only if the prompt uses it
+        if refs and "image 2" not in prompt.lower():
+            base = None  # he attached a picture and wants that one changed
+            prompt = "Edit image 1: %s. Keep everything else in image 1 exactly the same." % prompt.rstrip(". ")
+        else:
+            base = S.get("prevpic") if refs else S.get("latestpic")
         if base:
             refs = [base] + refs
             prompt = "Edit image 1: %s. Keep everything else in image 1 exactly the same." % prompt.rstrip(". ")
@@ -860,6 +876,7 @@ def tool_picture(arg, ask=True):
         with open(path, "rb") as f:
             js("onPic(%s)" % json.dumps("data:image/png;base64," + base64.b64encode(f.read()).decode()))
         S["latestpic"] = _b64jpeg(Image.open(path).convert("RGB"), 95)  # what "change that" refers to
+        S["picat"] = time.time()
         return ("Done. He can see it in the chat. It is saved as %s. If he wants changes to it, use "
                 "[[PICTURE: the change | edit]]." % path)
     except Exception as e:
@@ -915,7 +932,7 @@ HONEST_DOC = ("\n# Being honest\nYou only do something by writing its tag. Sayin
               "To message someone on Discord always use [[DM: name | message]] (it asks him before sending); never click or type your "
               "way there yourself.\n")
 # a reply that promises an action; flagged when no tool ran
-CLAIM_RE = re.compile(r"\b(i[\u2019']?m|i am|i[\u2019']?ll|i will|let me)\b[^.!?\n]{0,60}?\b(send|drop|open|mov|head|navigat|click|typ|switch|"
+CLAIM_RE = re.compile(r"\bi(?:[\u2019']?ve| have)? (?:just )?(?:fixed|changed|edited|removed|added|updated|generated|made (?:the|a|that) )|\b(i[\u2019']?m|i am|i[\u2019']?ll|i will|let me)\b[^.!?\n]{0,60}?\b(send|drop|open|mov|head|navigat|click|typ|switch|"
                       r"generat|clos|hop|proceed|do(?:ing)? it)", re.I)
 
 
@@ -2563,6 +2580,12 @@ def _reply(model, user_text, imgs, auto, swap):
             scan = PY_RE.sub("", PERSONA_RE.sub("", BLOCK_RE.sub("", full)))
             calls = FILE_RE.findall(scan) if step < lim else []
             tcalls = TOOL_RE.findall(scan) if step < lim else []
+            if not auto and step == 0 and not S.get("pics") and wants_edit(user_text):
+                if not (calls or blocks or pers or pys or tcalls):  # she only talked: the app starts the edit
+                    tcalls = [("PICTURE", user_text.replace("|", " ").replace("]", " ") + " | edit")]
+                else:  # she wrote a fresh prompt for a change: keep the old picture as the base
+                    tcalls = [(n, a + " | edit") if n.upper() == "PICTURE" and not re.search(r"\|\s*(edit|reuse)\s*$", a, re.I)
+                              else (n, a) for n, a in tcalls]
             if not (calls or blocks or pers or pys or tcalls):
                 break
             res, acted = [], True
@@ -3443,6 +3466,7 @@ class Api(models_page.ModelsApi):
         S["lastpics"] = list(imgs) or S.get("lastpics")
         if imgs:
             S["prevpic"], S["latestpic"] = S.get("latestpic"), imgs[0]
+            S["picat"] = time.time()
         shot = grab_screen() if S.get("screen") else None  # screen sharing ON: she sees it with every message
         if re.match(r"/pic\s", text, re.I):  # straight to the picture, her model doesn't get to decide
             S["busy"], S["last"] = True, time.time()
