@@ -816,7 +816,10 @@ PICTURE_DOC = ("\nYou CAN make pictures. [[PICTURE: detailed prompt]] makes one 
                "attached to his latest message: call them image 1 and image 2 in the prompt, image 1 sets the size and is the "
                "one being edited. To copy a pose or art style, image 1 should be the picture with that pose and style, and the "
                "prompt replaces its character with the one from image 2; if he attached them the other way round, ask him to "
-               "swap the order. The app itself asks him for permission every time, so never ask in chat, just write the tag, closed with two brackets ]]. Never say you are making a picture unless that same reply has the tag. Add | reuse after the prompt to use the images from his earlier request again. No video.\n")
+               "swap the order. The app itself asks him for permission every time, so never ask in chat, just write the tag, closed with two brackets ]]. Never say you are making a picture unless that same reply has the tag. Add | reuse after the prompt to use the images from his earlier request again. "
+               "When he wants something fixed or changed in the last picture in the chat (made by you or sent by him), never "
+               "describe a new picture: write [[PICTURE: only what to change | edit]], and that picture is used as the "
+               "reference. If he attached a picture to add something from it, call it image 2. No video.\n")
 
 
 def _enabled_loras(data_dir):
@@ -831,10 +834,18 @@ def _enabled_loras(data_dir):
 def tool_picture(arg, ask=True):
     if S.get("auto"):
         return "Only when he asks."
-    prompt, _, flag = (p.strip() for p in arg.rpartition("|")) if arg.lower().endswith("reuse") else (arg.strip(), "", "")
-    refs = (S.get("lastpics") if flag else S.get("pics")) or []
+    m = re.match(r"(.*)\|\s*(reuse|edit)\s*$", arg.strip(), re.S | re.I)
+    prompt, flag = (m.group(1).strip(), m.group(2).lower()) if m else (arg.strip(), "")
+    refs = (S.get("lastpics") if flag == "reuse" else S.get("pics")) or []
     if not prompt:
         return "Write what the picture should show."
+    if flag == "edit":  # the last picture in the chat is image 1, anything he just attached is image 2
+        base = S.get("prevpic") if refs else S.get("latestpic")
+        if base:
+            refs = [base] + refs
+            prompt = "Edit image 1: %s. Keep everything else in image 1 exactly the same." % prompt.rstrip(". ")
+        elif not refs:
+            return "There is no earlier picture to change. Ask him to attach it."
     if ask and not ask_action("She wants to make a picture", "%s\nUsing %d of your images. Her chat model unloads while it works."
                       % (prompt[:600], min(len(refs), 2))):
         return "He said no."
@@ -848,7 +859,9 @@ def tool_picture(arg, ask=True):
                             loras=_enabled_loras(DATA) or None)
         with open(path, "rb") as f:
             js("onPic(%s)" % json.dumps("data:image/png;base64," + base64.b64encode(f.read()).decode()))
-        return "Done. He can see it in the chat. It is saved as " + path
+        S["latestpic"] = _b64jpeg(Image.open(path).convert("RGB"), 95)  # what "change that" refers to
+        return ("Done. He can see it in the chat. It is saved as %s. If he wants changes to it, use "
+                "[[PICTURE: the change | edit]]." % path)
     except Exception as e:
         msg = "Could not make the picture: %s" % e
         js("onSys(%s)" % json.dumps(msg[:300]))
@@ -1596,6 +1609,40 @@ def clip_set(text):
     finally:
         u.CloseClipboard()
     return True
+
+
+def _pic(data_url):
+    return Image.open(io.BytesIO(base64.b64decode(data_url.split(",", 1)[1])))
+
+
+def clip_set_image(data_url):
+    """Put a picture on the clipboard: PNG for apps that take it, DIB for the rest."""
+    im = _pic(data_url).convert("RGBA")
+    png, bmp = io.BytesIO(), io.BytesIO()
+    im.save(png, "PNG")
+    flat = Image.new("RGB", im.size, "white")
+    flat.paste(im, mask=im.getchannel("A"))
+    flat.save(bmp, "BMP")
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    k.GlobalAlloc.restype = ctypes.c_void_p
+    k.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = [ctypes.c_void_p]
+    k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    u.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    if not u.OpenClipboard(None):
+        return False
+    try:
+        u.EmptyClipboard()
+        ok = False
+        for fmt, data in ((u.RegisterClipboardFormatW("PNG"), png.getvalue()), (8, bmp.getvalue()[14:])):
+            h = k.GlobalAlloc(0x2, len(data))
+            ctypes.memmove(k.GlobalLock(h), data, len(data))
+            k.GlobalUnlock(h)
+            ok = bool(u.SetClipboardData(fmt, h)) or ok
+        return ok
+    finally:
+        u.CloseClipboard()
 
 
 def tool_open(t):
@@ -3110,6 +3157,30 @@ class Api(models_page.ModelsApi):
     def win_min(self):
         webview.windows[0].minimize()
 
+    def pic_copy(self, url):
+        try:
+            return clip_set_image(url)
+        except Exception:
+            return False
+
+    def pic_save(self, url, mini=False):
+        """Ask where to save a chat picture. Returns a short note for the screen."""
+        try:
+            w = M if mini and M is not None else W
+            path = w.create_file_dialog(webview.FileDialog.SAVE, save_filename=time.strftime("picture-%Y%m%d-%H%M%S.png"),
+                                        file_types=("PNG image (*.png)", "JPEG image (*.jpg)"))
+            if not path:
+                return ""
+            path = path if isinstance(path, str) else path[0]
+            ext = os.path.splitext(path)[1].lower()
+            if ext not in (".png", ".jpg", ".jpeg"):
+                path, ext = path + ".png", ".png"
+            im = _pic(url)
+            im.convert("RGBA" if ext == ".png" else "RGB").save(path)
+            return "Saved"
+        except Exception as e:
+            return "Couldn't save: %s" % e
+
     def win_max(self):
         w = webview.windows[0]
         if MAXED[0]:
@@ -3370,11 +3441,14 @@ class Api(models_page.ModelsApi):
             return False
         S["pics"] = list(imgs)  # what he attached, without the screen shot
         S["lastpics"] = list(imgs) or S.get("lastpics")
+        if imgs:
+            S["prevpic"], S["latestpic"] = S.get("latestpic"), imgs[0]
         shot = grab_screen() if S.get("screen") else None  # screen sharing ON: she sees it with every message
         if re.match(r"/pic\s", text, re.I):  # straight to the picture, her model doesn't get to decide
             S["busy"], S["last"] = True, time.time()
             sess_add("user", text)
-            js("onUser(%s,%s)" % (json.dumps(text), json.dumps(thumbs)))
+            js("onUser(%s,%s,%s)" % (json.dumps(text), json.dumps(thumbs),
+                                     json.dumps(["data:image/jpeg;base64," + b for b in imgs])))
             js("onBotStart(false)")
 
             def run():
@@ -3395,7 +3469,8 @@ class Api(models_page.ModelsApi):
         S["msgs"].append({"role": "user", "content": (text + (" [image attached]" if imgs else "")) if text
                           else "(sent an image)"})
         sess_add("user", (text + " [image attached]") if imgs and text else (text or "(sent an image)"))
-        js("onUser(%s,%s)" % (json.dumps(text), json.dumps(thumbs)))
+        js("onUser(%s,%s,%s)" % (json.dumps(text), json.dumps(thumbs),
+                                     json.dumps(["data:image/jpeg;base64," + b for b in imgs])))
         js("onBotStart(false)")
         threading.Thread(target=worker, args=(model, text, (imgs + ([shot] if shot else [])) or None), daemon=True).start()
         return True
@@ -3516,6 +3591,8 @@ class Api(models_page.ModelsApi):
 
     def clear(self):
         S["msgs"] = []
+        S.pop("latestpic", None)
+        S.pop("prevpic", None)
         return True
 
     def pers_get(self):
@@ -3689,8 +3766,39 @@ function emoKey(e){const b=$('#emo');if(!b||b.style.display!=='block')return fal
  if(e.key==='Enter'||e.key==='Tab'){const t=e.target,x=emoCtx(t);if(x&&emoList[emoSel]){e.preventDefault();emoPut(t,x,EMO[emoList[emoSel]]);return true}}
  if(e.key==='Escape'){emoHide();return true}return false}
 document.addEventListener('focusout',e=>{if(e.target&&e.target.id==='in')setTimeout(emoHide,150)});
+/* pictures: click to open, right-click to copy or save */
+document.head.insertAdjacentHTML('beforeend','<style>img.pic{cursor:pointer}'
+ +'#picview{position:fixed;inset:0;z-index:100;display:flex;flex-direction:column;gap:10px;padding:12px;background:rgba(8,7,15,.97);border-radius:inherit}'
+ +'#panel #picview{position:absolute}'
+ +'#picview .pvbar{display:flex;gap:8px;flex:none}#picview .pvbar .sp{flex:1}'
+ +'#picview .pvbody{flex:1;min-height:0;min-width:0;display:flex;align-items:center;justify-content:center}'
+ +'#picview .pvbody img{max-width:100%;max-height:100%;object-fit:contain;cursor:default}'
+ +'#picmenu{position:fixed;z-index:110;padding:6px;border-radius:12px;background:#100e1c;border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.5)}'
+ +'#picmenu button{display:block;width:100%;text-align:left;background:none;border:0;color:var(--text);padding:7px 12px;border-radius:8px;cursor:pointer;font:inherit;font-size:13px}'
+ +'#picmenu button:hover{background:color-mix(in srgb,var(--a) 30%,transparent)}'
+ +'#picnote{position:fixed;z-index:120;left:50%;top:50%;transform:translate(-50%,-50%);padding:8px 16px;border-radius:999px;background:#100e1c;border:1px solid var(--line);pointer-events:none}</style>');
+const picSrc=i=>i.dataset.full||i.src;
+function picNote(t){if(!t)return;let n=$('#picnote');if(!n){n=document.createElement('div');n.id='picnote';($('#panel')||document.body).appendChild(n)}
+ n.textContent=t;clearTimeout(picNote.t);picNote.t=setTimeout(()=>n.remove(),1800)}
+const picCopy=async u=>picNote(await A().pic_copy(u)?'Copied':"Couldn't copy");
+const picSave=async u=>picNote(await A().pic_save(u,!!$('#panel')));
+const picMenuHide=()=>{const m=$('#picmenu');if(m)m.remove()};
+const picClose=()=>{picMenuHide();const v=$('#picview');if(v)v.remove()};
+function picOpen(u){picClose();const v=document.createElement('div');v.id='picview';
+ v.innerHTML='<div class="pvbar"><button class="btn" data-a="back">&#8592; Back</button><span class="sp"></span><button class="btn" data-a="copy">Copy</button><button class="btn" data-a="save">Save</button></div><div class="pvbody"><img class="pic" alt="picture"></div>';
+ v.querySelector('img').src=u;
+ v.onclick=e=>{const a=e.target.dataset.a;if(a==='copy')picCopy(u);else if(a==='save')picSave(u);else if(a==='back'||e.target.classList.contains('pvbody'))picClose()};
+ ($('#panel')||document.body).appendChild(v)}
+document.addEventListener('click',e=>{picMenuHide();if(e.target.matches('img.pic')&&!e.target.closest('#picview'))picOpen(picSrc(e.target))});
+document.addEventListener('contextmenu',e=>{picMenuHide();if(!e.target.matches('img.pic'))return;e.preventDefault();
+ const u=picSrc(e.target),m=document.createElement('div');m.id='picmenu';
+ [['Copy image',picCopy],['Save image as...',picSave]].forEach(([l,f])=>{const b=document.createElement('button');b.textContent=l;b.onclick=ev=>{ev.stopPropagation();picMenuHide();f(u)};m.appendChild(b)});
+ document.body.appendChild(m);const s=$('#panel'),r=s?s.getBoundingClientRect():{right:innerWidth,bottom:innerHeight};
+ m.style.left=Math.max(0,Math.min(e.clientX,r.right-m.offsetWidth-6))+'px';m.style.top=Math.max(0,Math.min(e.clientY,r.bottom-m.offsetHeight-6))+'px'});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&($('#picmenu')||$('#picview'))){e.preventDefault();e.stopImmediatePropagation();$('#picmenu')?picMenuHide():picClose()}},true);
+
 const askEls={};
-window.onPic=u=>{const d=document.createElement('div');d.className='msg bot';const i=document.createElement('img');i.src=u;i.style.cssText='max-width:100%;border-radius:10px';i.onload=()=>scroll();d.appendChild(i);$('#log').appendChild(d);if(typeof openPanel==='function')openPanel()};
+window.onPic=u=>{const d=document.createElement('div');d.className='msg bot';const i=document.createElement('img');i.src=u;i.className='pic';i.style.cssText='display:block;max-width:min(300px,100%);max-height:min(300px,45vh);border-radius:10px';i.onload=()=>scroll();d.appendChild(i);$('#log').appendChild(d);if(typeof openPanel==='function')openPanel()};
 const escA=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 window.onAsk=(id,title,detail,trust,always)=>{const d=document.createElement('div');d.className='msg bot';
  d.innerHTML='<b>'+escA(title)+'</b><div style="margin:6px 0;font-size:12px;opacity:.8;white-space:pre-wrap;max-height:150px;overflow:auto">'+escA(detail)+'</div><div class="ar" style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn pri" data-m="once">Allow</button>'+(trust?'<button class="btn" data-m="trust">Allow 5 min</button>':'')+(always?'<button class="btn" data-m="always">Always allow</button>':'')+'<button class="btn" data-m="deny">Deny</button></div>';
@@ -3942,7 +4050,7 @@ const workStatus=s=>{const i=Math.max(s.lastIndexOf('[[WRITE'),s.lastIndexOf('[[
 const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,$('#model').value,im)}
-window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
+window.onUser=(t,th,full)=>{const d=add('user',t||'');(th||[]).forEach((u,n)=>{const i=document.createElement('img');i.src=u;i.className='thumb pic';i.dataset.full=(full||[])[n]||u;d.appendChild(i)});scroll()};
 window.onBotStart=()=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace()};
 window.onSys=t=>add('sys',t);
 
@@ -4167,12 +4275,12 @@ function add(k,t){const d=document.createElement('div');d.className='msg '+k;d.t
 const workStatus=s=>{const i=Math.max(s.lastIndexOf('[[WRITE'),s.lastIndexOf('[[APPEND'),s.lastIndexOf('[[PY'));if(i<0||/\[\[\s*\/\s*(WRITE|APPEND|PY)/i.test(s.slice(i)))return '';
  const m=s.slice(i).match(/^\[\[\s*(WRITE|APPEND)\s*:\s*([^\]]+)\]\]/i);const n=(s.slice(i).match(/\n/g)||[]).length;return '\n\u270D '+(m?'Writing '+m[2].split(/[\\/]/).pop().trim():'Writing a script')+'... '+n+' lines'};
 const clean=s=>s.replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*?\[\[\s*\/\s*\1\s*\]\]/gi,'').replace(/\[\[\s*(WRITE|APPEND|PERSONA|PY)[\s\S]*$/i,'').replace(/\[\[\s*(LS|READ|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS)\s*(:[^\]]*)?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*?\]\]/gi,'').replace(/\[\[\s*(SAVE|mood)[\s\S]*$/i,'').replace(/\[\[\s*(smile|laugh|smug|annoyed|surprised|sad)\s*\]\]/gi,'').replace(/\[\[[^\]]*$/,'').trim();
-function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if($('#micbar'))return armClose();if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
+function armClose(){clearTimeout(idleT);idleT=setTimeout(()=>{if($('#micbar')||$('#picview'))return armClose();if(opened&&document.activeElement!==$('#in')&&!$('#in').value&&!pending.length)closePanel()},40000)}
 async function openPanel(){if(opened)return;opened=true;$('#av').classList.remove('unread');await A().mini_open(true);requestAnimationFrame(()=>document.body.classList.add('open'));setTimeout(scroll,60);armClose()}
-function closePanel(){if(!opened)return;opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
+function closePanel(){if(!opened)return;picClose();opened=false;document.body.classList.remove('open');setTimeout(()=>{if(!opened)A().mini_open(false)},280)}
 function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!/^\/?(stop|halt|abort|cancel|unload|sleep)\b/i.test(t)))return;
  $('#in').value='';$('#in').style.height='auto';const im=pending.slice();pending=[];renderPend();A().send(t,'',im);armClose()}
-window.onUser=(t,th)=>{const d=add('user',t||'');(th||[]).forEach(u=>{const i=document.createElement('img');i.src=u;i.className='thumb';d.appendChild(i)});scroll()};
+window.onUser=(t,th,full)=>{const d=add('user',t||'');(th||[]).forEach((u,n)=>{const i=document.createElement('img');i.src=u;i.className='thumb pic';i.dataset.full=(full||[])[n]||u;d.appendChild(i)});scroll()};
 window.onBotStart=auto=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();if(auto===true)openPanel()};
 window.onSys=t=>add('sys',t);
 window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw)+workStatus(raw);scroll()};
