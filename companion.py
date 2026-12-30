@@ -3716,6 +3716,9 @@ body.noglow .orb{display:none}
 .btn.pri{background:linear-gradient(135deg,var(--a),var(--a2));border:0;color:#0b0b14;font-weight:600}
 .btn.chip{font-size:12.5px}
 .sel option{background:#14121f;color:#f4f3ff}
+.top>*{flex-shrink:0;white-space:nowrap}
+.top #model{flex:0 1 240px;width:240px;min-width:0;text-overflow:ellipsis}
+.top #status{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .in{border-radius:12px;padding:7px 12px;user-select:text}
 .in:focus{border-color:var(--a);box-shadow:0 0 0 3px color-mix(in srgb,var(--a) 25%,transparent)}
 .app{position:relative;z-index:2;flex:1;display:flex;min-height:0}
