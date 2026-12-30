@@ -846,8 +846,9 @@ def wants_edit(text):
 def tool_picture(arg, ask=True):
     if S.get("auto"):
         return "Only when he asks."
-    m = re.match(r"(.*)\|\s*(reuse|edit)\s*$", arg.strip(), re.S | re.I)
-    prompt, flag = (m.group(1).strip(), m.group(2).lower()) if m else (arg.strip(), "")
+    m = re.match(r"(.*?)((?:\s*\|\s*(?:reuse|edit))+)\s*$", arg.strip(), re.S | re.I)
+    prompt, tail = (m.group(1).strip(), m.group(2).lower()) if m else (arg.strip(), "")
+    flag = "edit" if "edit" in tail else "reuse" if tail else ""
     refs = (S.get("lastpics") if flag == "reuse" else S.get("pics")) or []
     if not prompt:
         return "Write what the picture should show."
@@ -877,8 +878,7 @@ def tool_picture(arg, ask=True):
             js("onPic(%s)" % json.dumps("data:image/png;base64," + base64.b64encode(f.read()).decode()))
         S["latestpic"] = _b64jpeg(Image.open(path).convert("RGB"), 95)  # what "change that" refers to
         S["picat"] = time.time()
-        return ("Done. He can see it in the chat. It is saved as %s. If he wants changes to it, use "
-                "[[PICTURE: the change | edit]]." % path)
+        return "Done. He can see it in the chat. It is saved as %s. Do not make another one now." % path
     except Exception as e:
         msg = "Could not make the picture: %s" % e
         js("onSys(%s)" % json.dumps(msg[:300]))
@@ -2539,7 +2539,7 @@ def _reply(model, user_text, imgs, auto, swap):
             hist = hist[:-1] + [dict(hist[-1], images=imgs)]
         base = build_system("" if auto else user_text)
         sysmsg = base + ("" if auto else models_doc(model))
-        lim, full, fixes, acted = 3, "", 0, False
+        lim, full, fixes, acted, pic = 3, "", 0, False, ""
         for step in range(13):
             if cut() or (auto and S.get("epoch", 0) != ep):
                 break
@@ -2586,6 +2586,11 @@ def _reply(model, user_text, imgs, auto, swap):
                 else:  # she wrote a fresh prompt for a change: keep the old picture as the base
                     tcalls = [(n, a + " | edit") if n.upper() == "PICTURE" and not re.search(r"\|\s*(edit|reuse)\s*$", a, re.I)
                               else (n, a) for n, a in tcalls]
+            once = []  # one picture per message, whether he allowed it or not
+            for n, a in tcalls:
+                if n.upper() != "PICTURE" or not (pic or any(x.upper() == "PICTURE" for x, _ in once)):
+                    once.append((n, a))
+            tcalls = once
             if not (calls or blocks or pers or pys or tcalls):
                 break
             res, acted = [], True
@@ -2612,6 +2617,8 @@ def _reply(model, user_text, imgs, auto, swap):
                     break
                 js("onSys(%s)" % json.dumps("She used: " + name.upper() + ((" " + arg.strip()[:60]) if arg and arg.strip() else "")))
                 r = tool_exec(name, arg)
+                if name.upper() == "PICTURE":
+                    pic = r
                 if r.startswith(("Failed", "No results")):
                     js("onSys(%s)" % json.dumps(r[:200]))
                 res.append(name.upper() + ":\n" + r)
@@ -2663,6 +2670,8 @@ def _reply(model, user_text, imgs, auto, swap):
         S["busy"] = False
         return
     clean = re.sub(r"\[\[\s*quiet\s*\]\]", "", clean, flags=re.I).strip()
+    if not clean and pic:  # her last turn was only a repeated tag
+        clean = "There you go." if pic.startswith("Done") else "Okay, I didn't make it."
     saved = [save_memory(n, t) for n, t in SAVE_RE.findall(full)]
     if not auto and not saved:  # he asked her to remember and she forgot the tag: the app does it
         m = REMEMBER_RE.search(user_text or "")
