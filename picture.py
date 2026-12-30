@@ -1,5 +1,5 @@
 """Pictures through his own ComfyUI (FLUX.2 Klein 4B), run hidden only while a picture is being made."""
-import glob, json, os, random, socket, subprocess, time, urllib.parse, urllib.request, uuid
+import glob, json, os, random, shutil, socket, subprocess, time, urllib.parse, urllib.request, uuid
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DEFAULT_CLIP = "qwen_3_4b.safetensors"
@@ -102,8 +102,8 @@ def _upload(api, data):
     return json.loads(_call(api + "/upload/image", body, "multipart/form-data; boundary=" + mark))["name"]
 
 
-def _start(log):
-    py, cwd, paths, shared = _find()
+def _start(log, scratch):
+    py, cwd, paths, _ = _find()
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -118,9 +118,10 @@ def _start(log):
         with open(cfg, "w", encoding="utf-8") as f:
             json.dump(extra, f)
         cmd += ["--extra-model-paths-config", cfg]
-    for flag, folder in (("--input-directory", "input"), ("--output-directory", "output")):
-        if os.path.isdir(os.path.join(shared, folder)):
-            cmd += [flag, os.path.join(shared, folder)]
+    for name in ("input", "output", "temp"):  # nothing is left behind in ComfyUI's own folders
+        os.makedirs(os.path.join(scratch, name), exist_ok=True)
+    cmd += ["--input-directory", os.path.join(scratch, "input"), "--output-directory", os.path.join(scratch, "output"),
+            "--temp-directory", scratch]  # ComfyUI adds its own "temp" inside this one
     env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI", "PYTHON"))}
     env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=NOWIN)
@@ -138,8 +139,10 @@ def make(prompt, images, folder, cancelled, loras=None, clip_name=None):
     """images: list of jpeg bytes. Returns the path of the new picture. ComfyUI is closed again afterwards."""
     os.makedirs(folder, exist_ok=True)
     logfile = os.path.join(folder, "comfy.log")
+    scratch = os.path.join(folder, "_scratch")
+    shutil.rmtree(scratch, ignore_errors=True)  # left over if the app was closed mid-picture
     with open(logfile, "wb") as log:
-        proc, api = _start(log)
+        proc, api = _start(log, scratch)
         try:
             end = time.time() + 900
 
@@ -178,3 +181,4 @@ def make(prompt, images, folder, cancelled, loras=None, clip_name=None):
             return path
         finally:
             _stop(proc)
+            shutil.rmtree(scratch, ignore_errors=True)
