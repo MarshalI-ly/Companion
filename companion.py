@@ -681,6 +681,40 @@ def _backup_text(name, text):
     write(os.path.join(HIST_DIR, f"{datetime.now():%Y%m%d-%H%M%S}_{name}"), text)
 
 
+def _undo_list():
+    return _jload(os.path.join(HIST_DIR, "undo.json"), [])
+
+
+def remember_undo(path, old, new):
+    """old is None when she created the file. Keeps the last 20 changes."""
+    os.makedirs(HIST_DIR, exist_ok=True)
+    write(os.path.join(HIST_DIR, "undo.json"), json.dumps((_undo_list() + [{"path": path, "old": old, "new": new}])[-20:]))
+
+
+def tool_undo(_a=""):
+    """Take back her newest file change."""
+    log = _undo_list()
+    if not log:
+        return "There is no file change to undo."
+    e = log.pop()
+    p, old = e["path"], e["old"]
+    now = read(p) if os.path.isfile(p) else None
+    changed = now != e["new"]  # something else touched it since
+    if not _typed() and (changed or not _inside(p, DATA)):
+        warn = "\nIt was changed after her edit, so those later changes would be replaced." if changed else ""
+        if not ask_action("She wants to undo a file change", p + warn):
+            return "He said no."
+    if now is not None:
+        _backup_text(os.path.basename(p) + ".undone", now)  # the undo can be recovered by hand
+    if old is not None:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        write(p, old)
+    elif now is not None:
+        os.remove(p)
+    write(os.path.join(HIST_DIR, "undo.json"), json.dumps(log))
+    return ("Undone: %s is back to how it was." if old is not None else "Undone: removed %s, which she had created.") % p
+
+
 def ask_approval(path, diff, is_new):
     eid = str(int(time.time() * 1000))
     ev = threading.Event()
@@ -754,6 +788,7 @@ def apply_edit(kind, path, content):
             _backup_text(os.path.basename(p) + ".bak", old)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         write(p, new)
+        remember_undo(p, old if exists else None, new)
         msg = ("She created " if not exists else "She edited ") + p + "\n" + diff + ("\n(old copy saved in history/edits)" if exists else "")
         sess_log(msg.split("\n")[0])
         js("onSys(%s)" % json.dumps(msg))
@@ -862,7 +897,7 @@ def file_tool(kind, path):
 
 
 # ---------------------------------------------------------------- tools (search, reminders, PC control, scripts, chats)
-TOOL_NAMES = ("WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|ELEMENTS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
+TOOL_NAMES = ("WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|UNDO|ELEMENTS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
               "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|SWITCH|PICTURE|DM")
 # small models often close a tag with one ] instead of two, then nothing runs
 SHORT_RE = re.compile(r"(\[\[\s*(?:" + TOOL_NAMES + r")\s*:[^\[\]]*)\](?!\])", re.I)
@@ -889,7 +924,7 @@ TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs i
              "Never mention the tags. [[SEARCH: query]] web search. [[WEATHER: place]] weather and forecast. [[WEB: url]] read a web page. [[REMIND: 10 | text]] reminder "
              "(minutes, or 30s, 2h, or a clock time like 17:30; [[REMIND: list]] lists them). [[CLIPGET]] / [[CLIPSET: text]] "
              "clipboard. [[OPEN: app, folder or url]]. [[CLOSE: app]] (he approves; really ends it, you get the result).  [[MEDIA: playpause|next|prev|volup|voldown|mute]]. "
-             "[[TIME]] [[SYSINFO]] (time, CPU, RAM, GPU, the window he is in). [[PROCS]] running apps with exact names and RAM. [[RUN: sandbox\\name.py]] runs a Python file you wrote (he approves). [[TWITCH: channel]] reads live chat for 8 s. "
+             "[[UNDO]] takes back your last file write or edit (only when he asks). [[TIME]] [[SYSINFO]] (time, CPU, RAM, GPU, the window he is in). [[PROCS]] running apps with exact names and RAM. [[RUN: sandbox\\name.py]] runs a Python file you wrote (he approves). [[TWITCH: channel]] reads live chat for 8 s. "
              "[[DISCORD: channel id]] last messages. [[PY]]\ncode\n[[/PY]] runs a Python script (he approves it; never write "
              "malware or hacking tools). PC control (the app asks him when needed; looking and aiming work only while Screen sharing is ON): [[SCREEN]] look at the screen, [[CLICK: x,y]] "
              "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: ctrl+c]] "
@@ -2493,6 +2528,8 @@ def tool_exec(name, arg):
             return tool_search(a)
         if n == "SAVESPOT":
             return tool_savespot(a)
+        if n == "UNDO":
+            return tool_undo(a)
         if n == "SPOTS":
             return tool_spots(a)
         if n == "FORGETSPOT":
@@ -3189,7 +3226,8 @@ CMDS = (
     ("Apps and files", (("open", "<app, folder or url>", "open it"), ("close", "<app>", "close an app"), ("procs", "", "running apps"),
                         ("windows", "", "open windows"), ("focus", "<window>", "bring a window to the front"),
                         ("ls", "<folder or drives>", "list a folder"), ("read", "<file>", "read a text file"),
-                        ("media", "<playpause|next|prev|volup|voldown|mute>", "media keys"))),
+                        ("media", "<playpause|next|prev|volup|voldown|mute>", "media keys"),
+                        ("undo", "", "take back her last file change"))),
     ("Memory and reminders", (("save", "<fact>", "save to her memory"), ("remind", "<10 | text>  or  list", "set a reminder"),
                               ("clipget", "", "show the clipboard"), ("clipset", "<text>", "copy text"))),
     ("Code", (("py", "<code>", "run Python (asks first)"), ("run", "<file.py>", "run a file from her sandbox (asks first)"))),
