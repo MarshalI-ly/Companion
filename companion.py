@@ -691,12 +691,53 @@ def remember_undo(path, old, new):
     write(os.path.join(HIST_DIR, "undo.json"), json.dumps((_undo_list() + [{"path": path, "old": old, "new": new}])[-20:]))
 
 
+def tool_delpics(arg):
+    """Delete pictures SHE made (nothing else). They are moved aside, so undo brings them back."""
+    if S.get("auto"):
+        return "Only when he asks."
+    d = os.path.join(DATA, "pictures")
+    mine = sorted(f for f in (os.listdir(d) if os.path.isdir(d) else []) if re.fullmatch(r"\d{8}-\d{6}\.png", f))
+    want = (arg or "").strip().lower()
+    if want == "all":
+        pick = mine
+    elif want == "last":
+        pick = mine[-1:]
+    elif want.isdigit() and int(want) > 0:
+        pick = mine[-int(want):]
+    else:
+        return "Say which: all, last, or how many of the newest. You have made %d pictures." % len(mine)
+    if not pick:
+        return "There are no pictures you made to delete."
+    if not _typed() and not ask_action("She wants to delete %d picture(s) she made" % len(pick), "\n".join(pick[-40:])):
+        return "He said no."
+    bin_ = os.path.join(DATA, "history", "deleted_pictures")
+    os.makedirs(bin_, exist_ok=True)
+    moved = []
+    for f in pick:
+        a, b = os.path.join(d, f), os.path.join(bin_, f)
+        os.replace(a, b)
+        moved.append([a, b])
+    write_log = _undo_list() + [{"moved": moved}]
+    os.makedirs(HIST_DIR, exist_ok=True)
+    write(os.path.join(HIST_DIR, "undo.json"), json.dumps(write_log[-20:]))
+    return "Deleted %d picture(s). Undo brings them back." % len(moved)
+
+
 def tool_undo(_a=""):
     """Take back her newest file change."""
     log = _undo_list()
     if not log:
         return "There is no file change to undo."
     e = log.pop()
+    if "moved" in e:  # deleted pictures
+        n = 0
+        for a, b in e["moved"]:
+            if os.path.isfile(b) and not os.path.exists(a):
+                os.makedirs(os.path.dirname(a), exist_ok=True)
+                os.replace(b, a)
+                n += 1
+        write(os.path.join(HIST_DIR, "undo.json"), json.dumps(log))
+        return "Undone: brought back %d picture(s)." % n
     p, old = e["path"], e["old"]
     now = read(p) if os.path.isfile(p) else None
     changed = now != e["new"]  # something else touched it since
@@ -897,7 +938,7 @@ def file_tool(kind, path):
 
 
 # ---------------------------------------------------------------- tools (search, reminders, PC control, scripts, chats)
-TOOL_NAMES = ("WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|UNDO|ELEMENTS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
+TOOL_NAMES = ("WINDOWS|FOCUS|SAVESPOT|FORGETSPOT|SPOTS|SPOT|UNDO|DELPICS|ELEMENTS|SEARCH|WEATHER|WEB|REMIND|CLIPGET|CLIPSET|OPEN|CLOSE|MEDIA|TIME|SYSINFO|PROCS|RUN|SCREEN|CLICK|DCLICK|RCLICK|MOVE|DRAG|SCROLL|"
               "TYPE|KEY|HOLD|WAIT|PLAY|TWITCH|DISCORD|SWITCH|PICTURE|DM")
 # small models often close a tag with one ] instead of two, then nothing runs
 SHORT_RE = re.compile(r"(\[\[\s*(?:" + TOOL_NAMES + r")\s*:[^\[\]]*)\](?!\])", re.I)
@@ -924,7 +965,7 @@ TOOLS_DOC = ("\n# Tools\nWrite a tag in your reply to use a tool; the app runs i
              "Never mention the tags. [[SEARCH: query]] web search. [[WEATHER: place]] weather and forecast. [[WEB: url]] read a web page. [[REMIND: 10 | text]] reminder "
              "(minutes, or 30s, 2h, or a clock time like 17:30; [[REMIND: list]] lists them). [[CLIPGET]] / [[CLIPSET: text]] "
              "clipboard. [[OPEN: app, folder or url]]. [[CLOSE: app]] (he approves; really ends it, you get the result).  [[MEDIA: playpause|next|prev|volup|voldown|mute]]. "
-             "[[UNDO]] takes back your last file write or edit (only when he asks). [[TIME]] [[SYSINFO]] (time, CPU, RAM, GPU, the window he is in). [[PROCS]] running apps with exact names and RAM. [[RUN: sandbox\\name.py]] runs a Python file you wrote (he approves). [[TWITCH: channel]] reads live chat for 8 s. "
+             "[[DELPICS: all | last | a number]] deletes pictures YOU made (he approves; use only this for that, never a script). [[UNDO]] takes back your last file write or edit (only when he asks). [[TIME]] [[SYSINFO]] (time, CPU, RAM, GPU, the window he is in). [[PROCS]] running apps with exact names and RAM. [[RUN: sandbox\\name.py]] runs a Python file you wrote (he approves). [[TWITCH: channel]] reads live chat for 8 s. "
              "[[DISCORD: channel id]] last messages. [[PY]]\ncode\n[[/PY]] runs a Python script (he approves it; never write "
              "malware or hacking tools). PC control (the app asks him when needed; looking and aiming work only while Screen sharing is ON): [[SCREEN]] look at the screen, [[CLICK: x,y]] "
              "[[DCLICK: x,y]] [[RCLICK: x,y]] [[MOVE: x,y]] [[DRAG: x1,y1,x2,y2]] [[SCROLL: n]] (negative = down) [[TYPE: text]] [[KEY: ctrl+c]] "
@@ -1066,8 +1107,8 @@ HONEST_DOC = ("\n# Being honest\nYou only do something by writing its tag. Sayin
               "If you don't know or can't see something, say so. If he asks for something unclear, ask one short question.\n"
               "To message someone on Discord always use [[DM: name | message]] (it asks him before sending); never click or type your "
               "way there yourself.\n")
-# a reply that promises an action; flagged when no tool ran
-CLAIM_RE = re.compile(r"\bi(?:[\u2019']?ve| have)? (?:just )?(?:fixed|changed|edited|removed|added|updated|generated|made (?:the|a|that) )|\b(i[\u2019']?m|i am|i[\u2019']?ll|i will|let me)\b[^.!?\n]{0,60}?\b(send|drop|open|mov|head|navigat|click|typ|switch|"
+# a reply that claims or promises an action; challenged when no tool ran
+CLAIM_RE = re.compile(r"\bi (?:just )?(?:checked|verified|tested|ran|deleted|sent|saved|opened|closed|swapped|created)\b|\bi(?:[\u2019']?ve| have)? (?:just )?(?:fixed|changed|edited|removed|added|updated|generated|made (?:the|a|that) )|\b(i[\u2019']?m|i am|i[\u2019']?ll|i will|let me)\b[^.!?\n]{0,60}?\b(send|drop|open|mov|head|navigat|click|typ|switch|"
                       r"generat|clos|hop|proceed|do(?:ing)? it)", re.I)
 
 
@@ -2528,6 +2569,8 @@ def tool_exec(name, arg):
             return tool_search(a)
         if n == "SAVESPOT":
             return tool_savespot(a)
+        if n == "DELPICS":
+            return tool_delpics(a)
         if n == "UNDO":
             return tool_undo(a)
         if n == "SPOTS":
@@ -2746,6 +2789,13 @@ def _reply(model, user_text, imgs, auto, swap):
             if auto:  # nobody asked for anything (screen glance, idle remark): she may only talk
                 calls, blocks, pers, pys, tcalls = [], [], [], [], []
             if not (calls or blocks or pers or pys or tcalls):
+                if step == 0 and not auto and not SAVE_RE.search(full) and CLAIM_RE.search(full):  # one chance to come clean
+                    hist = hist + [{"role": "assistant", "content": full},
+                                   {"role": "user", "content": "[Automatic, not from him: you used NO tool, so you did not check or do anything. "
+                                    "If he asked for an action, write its tag now. Otherwise say in one honest line that you didn't do it. "
+                                    "Do not invent results or excuses.]"}]
+                    js("onSys('She claimed something without using a tool. Asking her again.')")
+                    continue
                 break
             res, acted = [], True
             want = next((a for n, a in tcalls if n.upper() == "SWITCH"), None)
@@ -3227,7 +3277,8 @@ CMDS = (
                         ("windows", "", "open windows"), ("focus", "<window>", "bring a window to the front"),
                         ("ls", "<folder or drives>", "list a folder"), ("read", "<file>", "read a text file"),
                         ("media", "<playpause|next|prev|volup|voldown|mute>", "media keys"),
-                        ("undo", "", "take back her last file change"))),
+                        ("undo", "", "take back her last change"),
+                        ("delpics", "<all | last | number>", "delete pictures she made"))),
     ("Memory and reminders", (("save", "<fact>", "save to her memory"), ("remind", "<10 | text>  or  list", "set a reminder"),
                               ("clipget", "", "show the clipboard"), ("clipset", "<text>", "copy text"))),
     ("Code", (("py", "<code>", "run Python (asks first)"), ("run", "<file.py>", "run a file from her sandbox (asks first)"))),
