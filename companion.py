@@ -852,7 +852,7 @@ def apply_edit(kind, path, content):
         if new == old:
             return "no change"
         diff = _diff(old, new)
-        if not own and not ask_approval(p, diff, not exists):
+        if (not own or CFG.get("perm") == "ask") and not ask_approval(p, diff, not exists):
             return "DENIED by him, nothing was changed"
         if exists:
             _backup_text(os.path.basename(p) + ".bak", old)
@@ -881,6 +881,8 @@ def apply_persona(text):
     old = slot["text"]
     if text == old:
         return "no change"
+    if CFG.get("perm") == "ask" and not ask_approval("her personality", _diff(old, text), False):
+        return "DENIED by him, nothing was changed"
     _backup_text("personality_slot%d.md" % (P["active"] + 1), old)
     slot["prev"] = {k: slot[k] for k in ("name", "gender", "text")}
     slot["text"] = text
@@ -2613,6 +2615,9 @@ def tool_elements(filt=""):
 def tool_exec(name, arg):
     n, a = name.upper(), (arg or "").strip()
     try:
+        if (n in ("CLIPSET", "MEDIA", "REMIND", "UNDO", "FORGETSPOT") and not (n == "REMIND" and a.lower() == "list")
+                and CFG.get("perm") == "ask" and not _typed() and not ask_action("She wants to use " + n, a or "(no details)")):
+            return "He said no."
         if n == "PICTURE":
             return tool_picture(a)
         if n == "DM":
