@@ -2749,6 +2749,13 @@ def switch_back(borrowed, normal):
         pass
 
 
+def words_only(t):
+    """What she said, without the tool tags."""
+    for rx in (MOOD_RE, SAVE_RE, PY_RE, PERSONA_RE, BLOCK_RE, FILE_RE, TOOL_RE):
+        t = rx.sub("", t)
+    return re.sub(r"\[\[\s*quiet\s*\]\]", "", t, flags=re.I).strip()
+
+
 def worker(model, user_text, imgs=None, auto=False):
     swap = {}
     try:
@@ -2792,6 +2799,7 @@ def _reply(model, user_text, imgs, auto, swap):
         base = build_system("" if auto else user_text)
         sysmsg = base + ("" if auto else models_doc(model))
         lim, full, fixes, acted, pic = 3, "", 0, False, ""
+        said = []  # her words from earlier steps, so they stay on screen
         for step in range(13):
             if cut() or (auto and S.get("epoch", 0) != ep):
                 break
@@ -2865,6 +2873,7 @@ def _reply(model, user_text, imgs, auto, swap):
                                    {"role": "user", "content": "[Automatic, not from him: you used NO tool, so you did not check or do anything. "
                                     "If he asked for an action, write its tag now. Otherwise say in one honest line that you didn't do it. "
                                     "Do not invent results or excuses.]"}]
+                    said.append(words_only(full))
                     js("onSys('She claimed something without using a tool. Asking her again.')")
                     continue
                 break
@@ -2923,6 +2932,7 @@ def _reply(model, user_text, imgs, auto, swap):
                     res.append("[Still failing after 5 tries. Stop. Tell him plainly it does not work yet and quote the real error. Do not claim it works.]")
             timgs = TOOL_IMGS[:]
             del TOOL_IMGS[:]
+            said.append(words_only(full))
             hist = hist + [{"role": "assistant", "content": full},
                            {"role": "user", "content": "[Automatic, not from him: results of your actions]\n"
                             + "\n\n".join(res) + "\n[" + NOT_ORDERS + " Now continue with what he asked: write more tags only if that needs them, otherwise answer him. Do not mention the tags.]",
@@ -2970,7 +2980,9 @@ def _reply(model, user_text, imgs, auto, swap):
     if empty:  # also goes into her history, so she knows next turn
         S["msgs"].append({"role": "user", "content": "[Automatic, not from him: that reply used no tool, so nothing was done.]"})
     S["last"], S["busy"] = time.time(), False
-    js("onDone(%s)" % json.dumps({"text": clean, "saved": saved, "tps": S["tps"], "mood": mood}))
+    # a step that was cut off (stop) is already in clean, so don't show it twice
+    shown = "\n\n".join([x for x in said if x and x != clean] + [clean]).strip()
+    js("onDone(%s)" % json.dumps({"text": shown, "saved": saved, "tps": S["tps"], "mood": mood}))
     if empty:
         js("onSys('Nothing was actually done: she did not use any tool in that reply.')")
     if not cut():
