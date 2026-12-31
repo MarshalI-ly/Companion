@@ -1037,6 +1037,26 @@ def wants_picture(text):
     return bool(PIC_RE.search(text or ""))
 
 
+PROMPT_SYS = ("You write prompts for an image generator. You get what a person asked for. Reply with ONE detailed English "
+              "prompt for that picture and nothing else. Keep every subject, number, colour, name, style and position he "
+              "stated, exactly. Put the main subject first, then what it is doing, the setting, lighting and art style. "
+              "Only fill in details he left open. Never add new people, animals, objects or text he did not ask for.")
+
+
+def write_prompt(model, request, earlier="", fallback=""):
+    """A separate, clean call whose only job is the picture prompt (no persona, memory or tools to distract her)."""
+    ask = ("His earlier messages, only to understand words like 'it' or 'that':\n%s\n\n" % earlier if earlier else "") \
+        + "His request: " + request
+    try:
+        r = http_json(OLLAMA + "/api/chat", {"model": model, "stream": False, "think": False, "keep_alive": keep_alive(),
+                      "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": 0.3, "num_predict": 250},
+                      "messages": [{"role": "system", "content": PROMPT_SYS}, {"role": "user", "content": ask}]}, timeout=180)
+        out = " ".join((r.get("message", {}).get("content") or "").replace("|", ",").replace("[", "").replace("]", "").split())
+        return out.strip('"') or fallback or request
+    except Exception:
+        return fallback or request
+
+
 def tool_picture(arg, ask=True):
     if S.get("auto"):
         return "Only when he asks."
@@ -2805,6 +2825,12 @@ def _reply(model, user_text, imgs, auto, swap):
                 if n.upper() != "PICTURE" or not (pic or any(x.upper() == "PICTURE" for x, _ in once)):
                     once.append((n, a))
             tcalls = once
+            # a brand new picture he asked for: write the prompt properly from HIS words
+            if step == 0 and not auto and not S.get("pics") and wants_picture(user_text):
+                earlier = "\n".join(m["content"][:300] for m in S["msgs"][:-1][-8:]
+                                    if m["role"] == "user" and not m["content"].startswith("["))[-900:]
+                tcalls = [(n, write_prompt(model, user_text, earlier, a)) if n.upper() == "PICTURE"
+                          and not re.search(r"\|\s*(edit|reuse)\s*$", a or "", re.I) else (n, a) for n, a in tcalls]
             if auto:  # nobody asked for anything (screen glance, idle remark): she may only talk
                 calls, blocks, pers, pys, tcalls = [], [], [], [], []
             if not (calls or blocks or pers or pys or tcalls):
