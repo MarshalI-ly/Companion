@@ -552,6 +552,23 @@ def memory_note():
     return "\n\n[Your saved memory. Use it and follow what he told you to do:\n" + "\n".join(keep) + "]" if keep else ""
 
 
+def no_repeats(hist):
+    """Drop older replies of hers that are nearly the same as a newer one, so she doesn't keep copying them."""
+    kept, seen = [], []
+    for m in reversed(hist):
+        if m["role"] == "assistant":
+            t = m["content"].lower()
+            if any(difflib.SequenceMatcher(None, t, x, autojunk=False).ratio() > 0.6 for x in seen):
+                continue
+            seen.append(t)
+        kept.append(m)
+    return kept[::-1]
+
+
+# old chats are only brought up when he asks about them; otherwise she keeps talking about them
+PAST_RE = re.compile(r"\b(remember|last (?:time|chat|night|session|week)|yesterday|earlier|before|we (?:talked|said|did|were)|(?:old|past|previous) chats?)\b", re.I)
+
+
 def build_system(user_text):
     files = sorted(f[:-3] for f in os.listdir(MEM_DIR) if f.endswith(".md"))
     words = set(re.findall(r"[a-z0-9]{4,}", user_text.lower()))
@@ -598,8 +615,9 @@ def build_system(user_text):
             + tools_doc() + f"Existing memory files: {', '.join(files)}\n\n## core\n"
             + read(os.path.join(MEM_DIR, "core.md"))[-3000:]
             + ("\n\n# Relevant notes\n" + "\n".join(notes) if notes else "")
-            + ("\n\n# Past sessions (your own summaries of earlier chats, oldest first)\n" + session_notes() if session_notes() else "")
-            + recall_chats(user_text))
+            + ("\n\n# Past sessions (your own summaries of earlier chats, oldest first)\n" + session_notes()
+               if PAST_RE.search(user_text) and session_notes() else "")
+            + (recall_chats(user_text) if PAST_RE.search(user_text) else ""))
 
 
 NUDGE_IDLE = ("[Automatic note, not from him: it has been quiet for a while. If you have something natural to say to "
@@ -2721,7 +2739,7 @@ def _reply(model, user_text, imgs, auto, swap):
         return True
 
     try:
-        hist = S["msgs"][-int(CFG["history_msgs"]):]
+        hist = no_repeats(S["msgs"][-int(CFG["history_msgs"]):])
         if auto:
             hist = hist + [{"role": "user", "content": user_text, **({"images": imgs} if imgs else {})}]
         elif imgs and hist:
@@ -2740,7 +2758,8 @@ def _reply(model, user_text, imgs, auto, swap):
             if not can_see(model):  # a text-only model rejects the whole request if it gets a picture
                 msgs = [{k: v for k, v in m.items() if k != "images"} for m in msgs]
             body = {"model": model, "messages": msgs, "stream": True, "think": False, "keep_alive": keep_alive(),
-                    "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"])}}
+                    "options": {"num_ctx": int(CFG["num_ctx"]), "temperature": float(CFG["temperature"]),
+                                "repeat_penalty": 1.15, "repeat_last_n": 512}}
             req = urllib.request.Request(OLLAMA + "/api/chat", json.dumps(body).encode(), UA)
             full, buf, t0 = "", "", time.time()
             with urllib.request.urlopen(req, timeout=300) as r:
