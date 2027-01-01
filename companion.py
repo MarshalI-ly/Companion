@@ -1,5 +1,5 @@
 """Companion - local Ollama control panel (pywebview UI, Marshall Music style)."""
-import ctypes, json, os, re, subprocess, sys, threading, time
+import ctypes, json, os, re, subprocess, sys, threading, time, zlib
 import urllib.error, urllib.request, webbrowser
 from datetime import datetime, timedelta
 import base64, io, shutil, atexit, difflib
@@ -1157,9 +1157,12 @@ HONEST_DOC = ("\n# Being honest\nYou only do something by writing its tag. Sayin
               "that same reply, or say plainly 'I didn't do it' and why. Never say it is done, sent or visible unless a result says so. "
               "If you don't know or can't see something, say so. If he asks for something unclear, ask one short question.\n"
               "To message someone on Discord always use [[DM: name | message]] (it asks him before sending); never click or type your "
-              "way there yourself.\n")
+              "way there yourself.\n"
+              "Never lie to him. If something failed, say it failed and give the real reason. If you are guessing, say you are "
+              "guessing. Only say untrue things when he clearly asks you to (a game, a story, a bluff), and stop when he asks. "
+              "Even then, never lie about what you actually did, errors, or permission requests.\n")
 # a reply that claims or promises an action; challenged when no tool ran
-CLAIM_RE = re.compile(r"\bi (?:just )?(?:checked|verified|tested|ran|deleted|sent|saved|opened|closed|swapped|created)\b|\bi(?:[\u2019']?ve| have)? (?:just )?(?:fixed|changed|edited|removed|added|updated|generated|made (?:the|a|that) )|\b(i[\u2019']?m|i am|i[\u2019']?ll|i will|let me)\b[^.!?\n]{0,60}?\b(send|drop|open|mov|head|navigat|click|typ|switch|"
+CLAIM_RE = re.compile(r"\bi (?:just )?(?:searched|googled|looked (?:it|that) up|checked|verified|tested|ran|deleted|sent|saved|opened|closed|swapped|created)\b|\bi(?:[\u2019']?ve| have)? (?:just )?(?:fixed|changed|edited|removed|added|updated|generated|made (?:the|a|that) )|\b(i[\u2019']?m|i am|i[\u2019']?ll|i will|let me)\b[^.!?\n]{0,60}?\b(send|drop|open|mov|head|navigat|click|typ|switch|"
                       r"generat|clos|hop|proceed|do(?:ing)? it)", re.I)
 
 
@@ -1647,7 +1650,18 @@ def _http_text(url, data=None, timeout=15, limit=400000):
     req = urllib.request.Request(url, data, {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                                              "Accept-Language": "en-US,en;q=0.9", "Accept": "text/html,application/json,*/*"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read(limit).decode(r.headers.get_content_charset() or "utf-8", "replace")
+        body = r.read(limit)
+        if r.headers.get("Content-Encoding", "").lower() == "gzip":  # some sites compress without being asked
+            body = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(body)
+        try:
+            return body.decode(r.headers.get_content_charset() or "utf-8", "replace")
+        except LookupError:  # the site named a text encoding that doesn't exist
+            return body.decode("utf-8", "replace")
+
+
+def _safe_url(url):
+    """Spaces and accented letters in a link crash urllib, so encode them first."""
+    return urllib.parse.quote(url.strip(), safe=":/?#[]@!$&'()*+,;=%-._~")
 
 
 def _strip_html(h):
@@ -1754,9 +1768,19 @@ def tool_weather(place):
 def tool_web(url):
     if not re.match(r"https?://", url, re.I):
         return "Only http/https links."
+    url = _safe_url(url)
     if not may_visit(url):
         return "He said no."
-    return _strip_html(_http_text(url))[:3500] or "(empty page)"
+    hint = " Try [[SEARCH: site:%s your words]] instead." % (urllib.parse.urlsplit(url).netloc or "the-site.com")
+    try:
+        text = _strip_html(_http_text(url))[:3500]
+    except urllib.error.HTTPError as e:
+        why = {403: "the site blocks apps like this one", 404: "that page doesn't exist",
+               429: "the site says too many requests"}.get(e.code, "the site returned an error")
+        return "Failed: %s (HTTP %d).%s" % (why, e.code, hint)
+    except Exception as e:
+        return "Failed: couldn't open the page (%s).%s" % (e, hint)
+    return text or "Failed: the page had no readable text (it probably needs a real browser)." + hint
 
 
 # --- reminders
@@ -2612,6 +2636,38 @@ def tool_elements(filt=""):
         "No readable controls found (this app may not expose them; use the screenshot)."
 
 
+DOING = {"SEARCH": "Searching the web", "WEB": "Reading a web page", "WEATHER": "Checking the weather", "SCREEN": "Looking at your screen",
+         "OPEN": "Opening", "CLOSE": "Closing", "PICTURE": "Making a picture", "DM": "Messaging on Discord", "RUN": "Running a script",
+         "TYPE": "Typing", "KEY": "Pressing keys", "CLICK": "Clicking", "REMIND": "Reminder", "READ": "Reading a file",
+         "LS": "Listing a folder", "WRITE": "Writing a file", "APPEND": "Adding to a file", "PY": "Running a Python script",
+         "PERSONA": "Rewriting her personality"}
+FAIL_STARTS = ("failed", "he said no", "he didn't", "no results", "not sent", "couldn't", "could not", "can't", "only ",
+               "unknown", "screen sharing is off", "tell me", "write it as")
+
+
+def activity(name, arg, run):
+    """Run one action and show it under her message. Written by the app, so she can't fake it."""
+    n = name.upper()
+    label = DOING.get(n, "Using " + n)
+    detail = " ".join((arg or "").split())[:80]
+    if detail:
+        label += ": " + detail
+    sid = uuid.uuid4().hex
+    js("onStep(%s,%s)" % (json.dumps(sid), json.dumps("\u23f3 " + label)))
+    try:
+        r = run()
+    except Exception as e:
+        js("onStep(%s,%s)" % (json.dumps(sid), json.dumps("\u2717 %s \u2192 %s" % (label, str(e)[:160]))))
+        raise
+    first = (str(r).strip().splitlines() or [""])[0][:160]
+    if str(r).lower().startswith(FAIL_STARTS) or "FAILED" in str(r)[:300]:
+        line = "\u2717 %s \u2192 %s" % (label, first)
+    else:
+        line = "\u2713 " + label
+    js("onStep(%s,%s)" % (json.dumps(sid), json.dumps(line)))
+    return r
+
+
 def tool_exec(name, arg):
     n, a = name.upper(), (arg or "").strip()
     try:
@@ -2890,25 +2946,21 @@ def _reply(model, user_text, imgs, auto, swap):
                 calls, blocks, pers, pys, tcalls = [], [], [], [], []
                 res.append("SWITCH:\n" + note)
             for kind, path in calls[:3]:
-                js("onSys(%s)" % json.dumps("She looked at: " + path.strip()))
-                res.append(kind.upper() + " " + path.strip() + ":\n" + file_tool(kind, path))
+                res.append(kind.upper() + " " + path.strip() + ":\n" + activity(kind, path, lambda: file_tool(kind, path)))
             for kind, path, content in blocks[:3]:
-                res.append(kind.upper() + " " + path.strip() + ": " + apply_edit(kind, path, content))
+                res.append(kind.upper() + " " + path.strip() + ": " + activity(kind, path, lambda: apply_edit(kind, path, content)))
             for text in pers[:1]:
-                res.append("PERSONA: " + apply_persona(text))
+                res.append("PERSONA: " + activity("PERSONA", "", lambda: apply_persona(text)))
             for name, arg in tcalls[:6]:
                 if cut():
                     break
-                js("onSys(%s)" % json.dumps("She used: " + name.upper() + ((" " + arg.strip()[:60]) if arg and arg.strip() else "")))
-                r = tool_exec(name, arg)
+                r = activity(name, arg, lambda: tool_exec(name, arg))
                 if name.upper() == "PICTURE":
                     pic = r
                     if r.startswith("Done") and can_see(model):
                         TOOL_IMGS.append(S["latestpic"])
                         r += (" The finished picture is attached: look at it and tell him in one short line what it actually shows,"
                               " and say so if it is not what he asked for.")
-                if r.startswith(("Failed", "No results")):
-                    js("onSys(%s)" % json.dumps(r[:200]))
                 res.append(name.upper() + ":\n" + r)
             if any(n.upper() in CONTROL | {"SCREEN", "WAIT"} for n, _ in tcalls[:6]):
                 lim = 12
@@ -2920,8 +2972,7 @@ def _reply(model, user_text, imgs, auto, swap):
                     except Exception:
                         pass
             for code in pys[:1]:
-                js("onSys(%s)" % json.dumps("She wants to run a Python script"))
-                res.append("PY:\n" + tool_py(code))
+                res.append("PY:\n" + activity("PY", "", lambda: tool_py(code)))
             if any(x.startswith("FAILED") or "FAILED" in x[:300] for x in res):
                 if fixes < 5:
                     fixes += 1
@@ -4422,6 +4473,8 @@ function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!
 window.onUser=(t,th,full)=>{const d=add('user',t||'');(th||[]).forEach((u,n)=>{const i=document.createElement('img');i.src=u;i.className='thumb pic';i.dataset.full=(full||[])[n]||u;d.appendChild(i)});scroll()};
 window.onBotStart=()=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace()};
 window.onSys=t=>add('sys',t);
+window.onStep=(id,t)=>{let d=document.getElementById('st'+id);if(!d){if(!botEl)return;const h=botEl.parentNode.classList.contains('brow')?botEl.parentNode:botEl;let b=h.nextElementSibling;
+ if(!b||!b.classList.contains('acts')){b=document.createElement('div');b.className='acts';h.after(b)}d=document.createElement('div');d.className='msg sys';d.id='st'+id;b.appendChild(d)}d.textContent=t;scroll()};
 
 /* C.AI roleplay tab */
 let RPID=null,RPBUSY=false,RPB=null;
@@ -4663,6 +4716,8 @@ function send(){const t=$('#in').value.trim();if((!t&&!pending.length)||(busy&&!
 window.onUser=(t,th,full)=>{const d=add('user',t||'');(th||[]).forEach((u,n)=>{const i=document.createElement('img');i.src=u;i.className='thumb pic';i.dataset.full=(full||[])[n]||u;d.appendChild(i)});scroll()};
 window.onBotStart=auto=>{botEl=add('bot','');botEl.classList.add('typing');raw='';busy=true;gotTok=false;mood='';setFace();if(auto===true)openPanel()};
 window.onSys=t=>add('sys',t);
+window.onStep=(id,t)=>{let d=document.getElementById('st'+id);if(!d){if(!botEl)return;const h=botEl.parentNode.classList.contains('brow')?botEl.parentNode:botEl;let b=h.nextElementSibling;
+ if(!b||!b.classList.contains('acts')){b=document.createElement('div');b.className='acts';h.after(b)}d=document.createElement('div');d.className='msg sys';d.id='st'+id;b.appendChild(d)}d.textContent=t;scroll()};
 window.onTok=t=>{if(!botEl)return;gotTok=true;lastTok=Date.now();raw+=t;botEl.textContent=clean(raw)+workStatus(raw);scroll()};
 window.onDone=p=>{mood=p.mood||'';if(mood){clearTimeout(moodT);moodT=setTimeout(()=>{mood='';setFace()},45000)};if(botEl){botEl.classList.remove('typing');botEl.textContent=p.text;if(!p.text)botEl.remove()}
  busy=false;setTimeout(setFace,400);if(!opened)$('#av').classList.add('unread');armClose()};
